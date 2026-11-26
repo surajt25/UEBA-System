@@ -1,0 +1,249 @@
+
+"""
+Centralized configuration for UEBA-VELOX.
+
+Loads environment variables and provides application-wide settings.
+"""
+
+import os
+from pathlib import Path
+from dataclasses import dataclass
+
+from dotenv import load_dotenv
+
+
+# --------------------------------------------------
+# 1. PROJECT ROOT AND ENVIRONMENT
+# --------------------------------------------------
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# Load .env from the project root, regardless of the
+# directory from which the application is executed.
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+
+# --------------------------------------------------
+# 2. HELPER FUNCTIONS
+# --------------------------------------------------
+
+def get_bool_env(name: str, default: bool) -> bool:
+    """Read and convert an environment variable to boolean."""
+
+    value = os.getenv(name)
+
+    if value is None:
+        return default
+
+    value = value.strip().lower()
+
+    if value in ("true", "1", "yes"):
+        return True
+
+    if value in ("false", "0", "no"):
+        return False
+
+    raise ValueError(
+        f"Invalid boolean value for {name}"
+    )
+
+
+def get_int_env(name: str, default: int) -> int:
+    """Read and convert an environment variable to integer."""
+
+    value = os.getenv(name)
+
+    if value is None:
+        return default
+
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError(
+            f"{name} must contain a valid integer."
+        )
+
+
+# --------------------------------------------------
+# 3. ELASTICSEARCH CONFIGURATION
+# --------------------------------------------------
+
+@dataclass(frozen=True)
+class ElasticsearchConfig:
+
+    url: str = os.getenv(
+        "ELASTICSEARCH_URL", ""
+    ).strip()
+
+    username: str = os.getenv(
+        "ELASTICSEARCH_USERNAME", ""
+    ).strip()
+
+    password: str = os.getenv(
+        "ELASTICSEARCH_PASSWORD", ""
+    )
+
+    verify_certs: bool = get_bool_env(
+        "ELASTICSEARCH_VERIFY_CERTS", True
+    )
+
+    ca_certs: str | None = os.getenv(
+        "ELASTICSEARCH_CA_CERTS"
+    )
+
+    request_timeout: int = get_int_env(
+        "ELASTICSEARCH_REQUEST_TIMEOUT", 60
+    )
+
+    max_retries: int = get_int_env(
+        "ELASTICSEARCH_MAX_RETRIES", 3
+    )
+
+    retry_on_timeout: bool = get_bool_env(
+        "ELASTICSEARCH_RETRY_ON_TIMEOUT", True
+    )
+
+
+# --------------------------------------------------
+# 4. ANALYSIS CONFIGURATION
+# --------------------------------------------------
+
+@dataclass(frozen=True)
+class AnalysisConfig:
+
+    # Default period when the dashboard does not
+    # provide a custom analysis date range.
+    default_lookback_days: int = get_int_env(
+        "DEFAULT_ANALYSIS_LOOKBACK_DAYS", 30
+    )
+
+    # Maximum permitted analysis window for the
+    # initial application configuration.
+    max_lookback_days: int = get_int_env(
+        "MAX_ANALYSIS_LOOKBACK_DAYS", 90
+    )
+
+
+# --------------------------------------------------
+# 5. EXTRACTION CONFIGURATION
+# --------------------------------------------------
+
+@dataclass(frozen=True)
+class ExtractionConfig:
+
+    default_page_size: int = get_int_env(
+        "EXTRACTION_PAGE_SIZE", 1000
+    )
+
+    max_page_size: int = get_int_env(
+        "EXTRACTION_MAX_PAGE_SIZE", 5000
+    )
+
+
+# --------------------------------------------------
+# 6. APPLICATION CONFIGURATION
+# --------------------------------------------------
+
+@dataclass(frozen=True)
+class AppConfig:
+
+    app_name: str = "UEBA-VELOX"
+
+    environment: str = os.getenv(
+        "APP_ENV", "development"
+    )
+
+    elasticsearch: ElasticsearchConfig = ElasticsearchConfig()
+
+    analysis: AnalysisConfig = AnalysisConfig()
+
+    extraction: ExtractionConfig = ExtractionConfig()
+
+
+# --------------------------------------------------
+# 7. CENTRAL SETTINGS OBJECT
+# --------------------------------------------------
+
+settings = AppConfig()
+
+
+# --------------------------------------------------
+# 8. CONFIGURATION VALIDATION
+# --------------------------------------------------
+
+def validate_elasticsearch_config() -> None:
+    """Validate required Elasticsearch configuration."""
+
+    es = settings.elasticsearch
+
+    missing = []
+
+    if not es.url:
+        missing.append("ELASTICSEARCH_URL")
+
+    if not es.username:
+        missing.append("ELASTICSEARCH_USERNAME")
+
+    if not es.password:
+        missing.append("ELASTICSEARCH_PASSWORD")
+
+    if missing:
+        raise ValueError(
+            "Missing required environment variables: "
+            + ", ".join(missing)
+        )
+
+    if not es.url.startswith(("http://", "https://")):
+        raise ValueError(
+            "ELASTICSEARCH_URL must start with "
+            "http:// or https://"
+        )
+
+    if es.request_timeout <= 0:
+        raise ValueError(
+            "Elasticsearch request timeout must be positive."
+        )
+
+    if es.max_retries < 0:
+        raise ValueError(
+            "Elasticsearch max retries cannot be negative."
+        )
+
+    if es.ca_certs and not Path(es.ca_certs).is_file():
+        raise ValueError(
+            "Configured Elasticsearch CA certificate "
+            "file does not exist."
+        )
+
+
+# --------------------------------------------------
+# 9. APPLICATION SETTINGS VALIDATION
+# --------------------------------------------------
+
+def validate_app_config() -> None:
+    """Validate analysis and extraction settings."""
+
+    analysis = settings.analysis
+    extraction = settings.extraction
+
+    if analysis.default_lookback_days <= 0:
+        raise ValueError(
+            "Default analysis lookback must be positive."
+        )
+
+    if analysis.max_lookback_days < analysis.default_lookback_days:
+        raise ValueError(
+            "Maximum analysis period cannot be smaller "
+            "than the default analysis period."
+        )
+
+    if extraction.default_page_size <= 0:
+        raise ValueError(
+            "Default extraction page size must be positive."
+        )
+
+    if extraction.max_page_size < extraction.default_page_size:
+        raise ValueError(
+            "Maximum page size cannot be smaller "
+            "than the default page size."
+        )

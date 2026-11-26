@@ -1,4 +1,3 @@
-
 """
 Centralized configuration for UEBA-VELOX.
 
@@ -12,9 +11,7 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 
 
-# --------------------------------------------------
 # 1. PROJECT ROOT AND ENVIRONMENT
-# --------------------------------------------------
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -23,9 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 
-# --------------------------------------------------
 # 2. HELPER FUNCTIONS
-# --------------------------------------------------
 
 def get_bool_env(name: str, default: bool) -> bool:
     """Read and convert an environment variable to boolean."""
@@ -64,9 +59,7 @@ def get_int_env(name: str, default: int) -> int:
         )
 
 
-# --------------------------------------------------
 # 3. ELASTICSEARCH CONFIGURATION
-# --------------------------------------------------
 
 @dataclass(frozen=True)
 class ElasticsearchConfig:
@@ -103,10 +96,7 @@ class ElasticsearchConfig:
         "ELASTICSEARCH_RETRY_ON_TIMEOUT", True
     )
 
-
-# --------------------------------------------------
 # 4. ANALYSIS CONFIGURATION
-# --------------------------------------------------
 
 @dataclass(frozen=True)
 class AnalysisConfig:
@@ -124,9 +114,7 @@ class AnalysisConfig:
     )
 
 
-# --------------------------------------------------
 # 5. EXTRACTION CONFIGURATION
-# --------------------------------------------------
 
 @dataclass(frozen=True)
 class ExtractionConfig:
@@ -140,9 +128,7 @@ class ExtractionConfig:
     )
 
 
-# --------------------------------------------------
 # 6. APPLICATION CONFIGURATION
-# --------------------------------------------------
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -160,16 +146,12 @@ class AppConfig:
     extraction: ExtractionConfig = ExtractionConfig()
 
 
-# --------------------------------------------------
 # 7. CENTRAL SETTINGS OBJECT
-# --------------------------------------------------
 
 settings = AppConfig()
 
 
-# --------------------------------------------------
 # 8. CONFIGURATION VALIDATION
-# --------------------------------------------------
 
 def validate_elasticsearch_config() -> None:
     """Validate required Elasticsearch configuration."""
@@ -216,9 +198,7 @@ def validate_elasticsearch_config() -> None:
         )
 
 
-# --------------------------------------------------
 # 9. APPLICATION SETTINGS VALIDATION
-# --------------------------------------------------
 
 def validate_app_config() -> None:
     """Validate analysis and extraction settings."""

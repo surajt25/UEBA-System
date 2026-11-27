@@ -128,7 +128,28 @@ class ExtractionConfig:
     )
 
 
-# 6. APPLICATION CONFIGURATION
+# 6. INGESTION CONFIGURATION
+
+@dataclass(frozen=True)
+class IngestionConfig:
+
+    checkpoint_db_path: Path = Path(
+        os.getenv(
+            "INGESTION_CHECKPOINT_DB",
+            str(PROJECT_ROOT / "data" / "metadata" / "ingestion.db")
+        )
+    ).expanduser()
+
+    overlap_minutes: int = get_int_env(
+        "INGESTION_OVERLAP_MINUTES", 5
+    )
+
+    pit_keep_alive: str = os.getenv(
+        "INGESTION_PIT_KEEP_ALIVE", "2m"
+    ).strip()
+
+
+# 7. APPLICATION CONFIGURATION
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -145,13 +166,14 @@ class AppConfig:
 
     extraction: ExtractionConfig = ExtractionConfig()
 
+    ingestion: IngestionConfig = IngestionConfig()
 
-# 7. CENTRAL SETTINGS OBJECT
+# 8. CENTRAL SETTINGS OBJECT
 
 settings = AppConfig()
 
 
-# 8. CONFIGURATION VALIDATION
+# 9. CONFIGURATION VALIDATION
 
 def validate_elasticsearch_config() -> None:
     """Validate required Elasticsearch configuration."""
@@ -198,13 +220,29 @@ def validate_elasticsearch_config() -> None:
         )
 
 
-# 9. APPLICATION SETTINGS VALIDATION
+# 10. APPLICATION SETTINGS VALIDATION
 
 def validate_app_config() -> None:
     """Validate analysis and extraction settings."""
 
     analysis = settings.analysis
     extraction = settings.extraction
+    ingestion = settings.ingestion
+
+    if ingestion.overlap_minutes < 0:
+        raise ValueError(
+            "Ingestion overlap cannot be negative."
+        )
+
+    if not ingestion.pit_keep_alive:
+        raise ValueError(
+            "PIT keep_alive cannot be empty."
+        )
+
+    if not ingestion.pit_keep_alive.endswith(("s", "m", "h")):
+        raise ValueError(
+            "PIT keep_alive must use seconds, minutes or hours."
+        )
 
     if analysis.default_lookback_days <= 0:
         raise ValueError(

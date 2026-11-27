@@ -11,10 +11,11 @@ venv/
 __pycache__/
 *.py[cod]
 
-# Generated data and company logs
+# UEBA runtime data
 data/raw/
 data/processed/
 data/features/
+data/metadata/
 
 # Logs
 *.log
@@ -29,3 +30,9 @@ project_structure.txt
 # OS files
 .DS_Store
 Thumbs.db
+
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3

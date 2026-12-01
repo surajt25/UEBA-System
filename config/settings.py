@@ -149,7 +149,21 @@ class IngestionConfig:
     ).strip()
 
 
-# 7. APPLICATION CONFIGURATION
+# 7. FEATURE STORE CONFIGURATION
+
+@dataclass(frozen=True)
+class FeatureStoreConfig:
+
+    hmac_key: str = os.getenv(
+        "FEATURE_STORE_HMAC_KEY", ""
+    ).strip()
+
+    default_window_minutes: int = get_int_env(
+        "FEATURE_WINDOW_MINUTES", 15
+    )
+
+
+# 8. APPLICATION CONFIGURATION
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -168,12 +182,15 @@ class AppConfig:
 
     ingestion: IngestionConfig = IngestionConfig()
 
-# 8. CENTRAL SETTINGS OBJECT
+    feature_store: FeatureStoreConfig = FeatureStoreConfig()
+
+
+# 9. CENTRAL SETTINGS OBJECT
 
 settings = AppConfig()
 
 
-# 9. CONFIGURATION VALIDATION
+# 10. CONFIGURATION VALIDATION
 
 def validate_elasticsearch_config() -> None:
     """Validate required Elasticsearch configuration."""
@@ -220,7 +237,7 @@ def validate_elasticsearch_config() -> None:
         )
 
 
-# 10. APPLICATION SETTINGS VALIDATION
+# 11. APPLICATION SETTINGS VALIDATION
 
 def validate_app_config() -> None:
     """Validate analysis and extraction settings."""
@@ -228,6 +245,19 @@ def validate_app_config() -> None:
     analysis = settings.analysis
     extraction = settings.extraction
     ingestion = settings.ingestion
+
+    feature_store = settings.feature_store
+
+    if len(feature_store.hmac_key.encode("utf-8")) < 32:
+        raise ValueError(
+            "Feature Store HMAC key must contain "
+            "at least 32 bytes."
+        )
+
+    if feature_store.default_window_minutes <= 0:
+        raise ValueError(
+            "Feature Store window duration must be positive."
+        )
 
     if ingestion.overlap_minutes < 0:
         raise ValueError(

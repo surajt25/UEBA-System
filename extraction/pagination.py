@@ -7,10 +7,11 @@ large Elasticsearch datasets in manageable batches.
 This module performs read-only searches.
 """
 
+from collections.abc import Mapping
 import logging
-from typing import Iterator
+from typing import Any, Iterator, Optional
 
-from extraction.es_client import es
+from extraction.es_client import get_es_client
 from config.settings import settings
 
 
@@ -44,27 +45,24 @@ def validate_pagination(
 
 # 2. ITERATE THROUGH ELASTICSEARCH BATCHES
 
-def iter_search_batches(
+def iter_search_batches_with_meta(
     index: str,
     query: dict,
     batch_size: int | None = None,
-    keep_alive: str = "2m"
-) -> Iterator[list[dict]]:
+    keep_alive: str = "2m",
+    es_client: Optional[Any] = None,
+    request_timeout: Optional[int] = None,
+    initial_search_after: Optional[list[Any]] = None,
+) -> Iterator[tuple[list[dict], dict[str, Any]]]:
     """
-    Retrieve Elasticsearch documents using PIT
-    and search_after pagination.
-
-    Yields:
-        Lists of Elasticsearch hit dictionaries.
-
-    Important:
-        - Does not load all documents into memory.
-        - Maintains a consistent PIT search context.
-        - Uses _shard_doc as a unique PIT tie-breaker.
-        - Closes PIT after completion or failure.
+    Retrieve Elasticsearch documents using PIT + search_after, yielding `(hits, meta)`
+    per page where `meta` surfaces `timed_out`, `shard_failures`, and `shards_total`.
+    Always closes the PIT context in `finally`.
     """
 
-    if es is None:
+    client = es_client if es_client is not None else get_es_client()
+
+    if client is None:
         raise RuntimeError(
             "Elasticsearch client is not initialized."
         )
@@ -83,18 +81,13 @@ def iter_search_batches(
 
     validate_pagination(page_size, keep_alive)
 
-    # Create a separate query dictionary.
-    # The original Query Builder output remains unchanged.
     search_query = query.copy()
-
-    # Pagination controls these fields.
     search_query.pop("size", None)
     search_query.pop("sort", None)
     search_query.pop("search_after", None)
     search_query.pop("pit", None)
     search_query.pop("from", None)
 
-    # Stable ordering inside the PIT.
     sort_order = [
         {"@timestamp": {"order": "asc"}},
         {"_shard_doc": {"order": "asc"}}
@@ -103,16 +96,11 @@ def iter_search_batches(
     pit_id = None
 
     try:
-
-        # OPEN POINT IN TIME
-
-        pit_response = es.open_point_in_time(
+        pit_response = client.open_point_in_time(
             index=index,
             keep_alive=keep_alive
         )
-
         pit_id = pit_response.get("id")
-
         if not pit_id:
             raise RuntimeError(
                 "Elasticsearch did not return a PIT ID."
@@ -120,14 +108,10 @@ def iter_search_batches(
 
         logger.info("PIT opened successfully for %s", index)
 
-        # PAGINATION LOOP
-
-        search_after = None
+        search_after = initial_search_after
         batch_number = 0
 
         while True:
-
-            # Always use the most recently returned PIT ID.
             pit = {
                 "id": pit_id,
                 "keep_alive": keep_alive
@@ -139,60 +123,88 @@ def iter_search_batches(
                 "sort": sort_order,
                 "pit": pit
             }
-
             if search_after is not None:
                 request["search_after"] = search_after
+            if request_timeout is not None:
+                request["request_timeout"] = request_timeout
 
-            response = es.search(**request)
+            response = client.search(**request)
 
-            # Elasticsearch can return an updated PIT ID.
             updated_pit_id = response.get("pit_id")
-
             if updated_pit_id:
                 pit_id = updated_pit_id
 
-            hits = response.get("hits", {}).get("hits", [])
+            shards = response.get("_shards") or {}
+            shard_failures = int(shards.get("failed", 0)) if isinstance(shards, Mapping) else 0
+            shards_total = int(shards.get("total", 0)) if isinstance(shards, Mapping) else 0
+            timed_out = bool(response.get("timed_out", False))
+            hits_block = response.get("hits", {}) or {}
+            hits = hits_block.get("hits", [])
+            total_obj = hits_block.get("total", {})
+            total_hits = int(total_obj.get("value", 0)) if isinstance(total_obj, Mapping) else int(total_obj or 0)
 
-            # No more matching documents.
+            meta = {
+                "timed_out": timed_out,
+                "shard_failures": shard_failures,
+                "shards_total": shards_total,
+                "total_hits": total_hits,
+            }
+
             if not hits:
-                logger.info(
-                    "Pagination completed for %s",
-                    index
-                )
+                if timed_out or shard_failures > 0:
+                    yield ([], meta)
+                logger.info("Pagination completed for %s", index)
                 break
 
             batch_number += 1
-
             logger.info(
                 "Batch %s retrieved: %s documents",
                 batch_number,
                 len(hits)
             )
 
-            # Read cursor from the last document.
             last_sort_values = hits[-1].get("sort")
-
             if not last_sort_values:
                 raise RuntimeError(
                     "Last document does not contain sort values."
                 )
 
             search_after = last_sort_values
-
-            # Yield current batch to the caller.
-            yield hits
+            yield (hits, meta)
 
     finally:
-
-        # CLOSE POINT IN TIME
         if pit_id:
-
             try:
-                es.close_point_in_time(id=pit_id)
-
+                client.close_point_in_time(id=pit_id)
                 logger.info("PIT closed successfully.")
-
             except Exception:
                 logger.exception(
                     "Failed to close Elasticsearch PIT."
                 )
+
+
+def iter_search_batches(
+    index: str,
+    query: dict,
+    batch_size: int | None = None,
+    keep_alive: str = "2m",
+    es_client: Optional[Any] = None
+) -> Iterator[list[dict]]:
+    """
+    Retrieve Elasticsearch documents using PIT
+    and search_after pagination.
+    """
+
+    batches = iter_search_batches_with_meta(
+        index=index,
+        query=query,
+        batch_size=batch_size,
+        keep_alive=keep_alive,
+        es_client=es_client,
+    )
+    try:
+        for hits, _meta in batches:
+            if hits:
+                yield hits
+    finally:
+        batches.close()

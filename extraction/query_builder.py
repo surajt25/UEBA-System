@@ -7,10 +7,13 @@ This module does not execute queries.
 """
 
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Optional
 
 from extraction.source_registry import get_source
 from config.settings import settings
+
+_FIELD_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.*@-]+$")
 
 
 # 1. BUILD TIME RANGE
@@ -102,6 +105,7 @@ def build_source_query(
     host_names: Optional[list[str]] = None,
     user_names: Optional[list[str]] = None,
     extra_filters: Optional[list[dict]] = None,
+    source_includes: Optional[list[str]] = None,
     size: Optional[int] = None
 ) -> dict:
     """
@@ -192,7 +196,7 @@ def build_source_query(
 
             filters.append(item)
 
-    return {
+    query_doc = {
         "size": page_size,
         "track_total_hits": True,
         "query": {
@@ -208,6 +212,26 @@ def build_source_query(
             }
         ]
     }
+
+    if source_includes is not None:
+        if not isinstance(source_includes, (list, tuple)) or not source_includes:
+            raise ValueError(
+                "source_includes must be a non-empty list of field names."
+            )
+
+        validated_includes: list[str] = []
+        for field in source_includes:
+            if (
+                not isinstance(field, str)
+                or not field.strip()
+                or not _FIELD_NAME_PATTERN.fullmatch(field.strip())
+            ):
+                raise ValueError(f"Invalid source_includes field: {field!r}")
+            validated_includes.append(field.strip())
+
+        query_doc["source_includes"] = validated_includes
+
+    return query_doc
 
 
 # 3. BUILD GENERAL EXTRACTION QUERY

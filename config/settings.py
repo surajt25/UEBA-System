@@ -163,7 +163,33 @@ class FeatureStoreConfig:
     )
 
 
-# 8. APPLICATION CONFIGURATION
+# 8. API CONFIGURATION
+
+@dataclass(frozen=True)
+class ApiConfig:
+
+    cors_origins: str = os.getenv(
+        "UEBA_CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).strip()
+
+    rate_limit_per_minute: int = get_int_env(
+        "UEBA_RATE_LIMIT_PER_MINUTE", 120
+    )
+
+    viewer_token: str = os.getenv("UEBA_VIEWER_TOKEN", "").strip()
+    analyst_token: str = os.getenv("UEBA_ANALYST_TOKEN", "").strip()
+    admin_token: str = os.getenv("UEBA_ADMIN_TOKEN", "").strip()
+
+    analytics_db_path: Path = Path(
+        os.getenv(
+            "UEBA_ANALYTICS_DB",
+            str(PROJECT_ROOT / "data" / "metadata" / "ueba_analytics.db"),
+        )
+    ).expanduser()
+
+
+# 9. APPLICATION CONFIGURATION
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -183,6 +209,8 @@ class AppConfig:
     ingestion: IngestionConfig = IngestionConfig()
 
     feature_store: FeatureStoreConfig = FeatureStoreConfig()
+
+    api: ApiConfig = ApiConfig()
 
 
 # 9. CENTRAL SETTINGS OBJECT
@@ -219,6 +247,17 @@ def validate_elasticsearch_config() -> None:
             "ELASTICSEARCH_URL must start with "
             "http:// or https://"
         )
+
+    if settings.environment.strip().lower() == "production":
+        if not es.url.startswith("https://"):
+            raise ValueError(
+                "ELASTICSEARCH_URL must use https:// in production."
+            )
+
+        if not es.verify_certs:
+            raise ValueError(
+                "ELASTICSEARCH_VERIFY_CERTS cannot be disabled in production."
+            )
 
     if es.request_timeout <= 0:
         raise ValueError(

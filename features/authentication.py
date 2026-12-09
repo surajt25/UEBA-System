@@ -28,11 +28,25 @@ logger = logging.getLogger(__name__)
 SUCCESS_EVENT_CODE = "4624"
 FAILURE_EVENT_CODE = "4625"
 LOGOFF_EVENT_CODE = "4634"
+USER_LOGOFF_EVENT_CODE = "4647"
+EXPLICIT_CRED_EVENT_CODE = "4648"
+SPECIAL_PRIV_EVENT_CODE = "4672"
+KERBEROS_TGT_EVENT_CODE = "4768"
+KERBEROS_TGS_EVENT_CODE = "4769"
+KERBEROS_PREAUTH_FAIL_CODE = "4771"
+NTLM_VALIDATION_EVENT_CODE = "4776"
 
 SUPPORTED_EVENT_CODES = {
     SUCCESS_EVENT_CODE,
     FAILURE_EVENT_CODE,
-    LOGOFF_EVENT_CODE
+    LOGOFF_EVENT_CODE,
+    USER_LOGOFF_EVENT_CODE,
+    EXPLICIT_CRED_EVENT_CODE,
+    SPECIAL_PRIV_EVENT_CODE,
+    KERBEROS_TGT_EVENT_CODE,
+    KERBEROS_TGS_EVENT_CODE,
+    KERBEROS_PREAUTH_FAIL_CODE,
+    NTLM_VALIDATION_EVENT_CODE,
 }
 
 WRONG_PASSWORD_SUBSTATUS = "0xc000006a"
@@ -126,6 +140,18 @@ class AuthenticationFeatureExtractor:
             default={}
         )
 
+        event_code = str(
+            self._get_nested(source, "event", "code", default="")
+        ).strip()
+
+        # For 4672 (special privileges assigned), Windows populates SubjectUserName.
+        if event_code == SPECIAL_PRIV_EVENT_CODE:
+            subj_user = self._normalize_text(event_data.get("SubjectUserName"))
+            subj_domain = self._normalize_text(event_data.get("SubjectDomainName"))
+            if subj_user:
+                uname = subj_user.casefold()
+                return f"{subj_domain.casefold()}\\{uname}" if subj_domain else uname
+
         # Priority 1: Raw Windows target identity.
         # TargetUserName represents the account being authenticated.
 
@@ -201,22 +227,38 @@ class AuthenticationFeatureExtractor:
         )
 
         # Determine expected outcome from Windows Event ID.
-
-        expected_outcome = {
+        # Note: 4768, 4769, 4776 can legitimately have success or failure outcomes.
+        fixed_outcome_map = {
             SUCCESS_EVENT_CODE: "success",
             FAILURE_EVENT_CODE: "failure",
-            LOGOFF_EVENT_CODE: "success"
-        }.get(event_code)
+            LOGOFF_EVENT_CODE: "success",
+            USER_LOGOFF_EVENT_CODE: "success",
+            EXPLICIT_CRED_EVENT_CODE: "success",
+            SPECIAL_PRIV_EVENT_CODE: "success",
+            KERBEROS_PREAUTH_FAIL_CODE: "failure",
+        }
+        variable_outcome_codes = {
+            KERBEROS_TGT_EVENT_CODE,
+            KERBEROS_TGS_EVENT_CODE,
+            NTLM_VALIDATION_EVENT_CODE,
+        }
 
-        if expected_outcome is None:
+        if event_code not in SUPPORTED_EVENT_CODES:
             raise ValueError(
                 f"Unsupported authentication event code: {event_code}"
             )
 
-        # Infer outcome when ECS outcome is missing.
+        expected_outcome = fixed_outcome_map.get(event_code)
 
+        # Infer outcome when ECS outcome is missing.
         if outcome is None:
-            outcome = expected_outcome
+            if expected_outcome is not None:
+                outcome = expected_outcome
+            elif event_code in variable_outcome_codes:
+                status = str(
+                    self._get_nested(source, "winlog", "event_data", "Status", default="0x0")
+                ).strip().lower()
+                outcome = "success" if status in ("0x0", "0x00000000", "0", "") else "failure"
 
         outcome = str(outcome).strip().lower()
 
@@ -225,9 +267,8 @@ class AuthenticationFeatureExtractor:
                 f"Unexpected authentication outcome: {outcome}"
             )
 
-        # Reject contradictory event classifications.
-
-        if outcome != expected_outcome:
+        # Reject contradictory event classifications for fixed-outcome events.
+        if expected_outcome is not None and outcome != expected_outcome:
             raise ValueError(
                 f"Authentication outcome mismatch: "
                 f"Event ID {event_code} expects "
@@ -260,7 +301,7 @@ class AuthenticationFeatureExtractor:
         # A. EVENT ID 4634: SUCCESSFUL LOGOFF
         # --------------------------------------------------
 
-        if event_code == LOGOFF_EVENT_CODE:
+        if event_code in (LOGOFF_EVENT_CODE, USER_LOGOFF_EVENT_CODE):
 
             logoff_type_features = {
                 "0": "system_logoffs",
@@ -302,7 +343,42 @@ class AuthenticationFeatureExtractor:
             return features
 
         # --------------------------------------------------
-        # B. EVENT ID 4624 / 4625: LOGON EVENTS
+        # B. EXTENDED AUTHENTICATION & KERBEROS / NTLM EVENTS
+        # --------------------------------------------------
+
+        if event_code in {
+            EXPLICIT_CRED_EVENT_CODE,
+            SPECIAL_PRIV_EVENT_CODE,
+            KERBEROS_TGT_EVENT_CODE,
+            KERBEROS_TGS_EVENT_CODE,
+            KERBEROS_PREAUTH_FAIL_CODE,
+            NTLM_VALIDATION_EVENT_CODE,
+        }:
+            return {
+                "authentication_events": 1,
+                "successful_logons": 0,
+                "failed_logons": 0,
+                "failed_password_attempts": 0,
+                "logoff_events": 0,
+                "explicit_credential_logons": int(event_code == EXPLICIT_CRED_EVENT_CODE),
+                "privileged_logons": int(event_code == SPECIAL_PRIV_EVENT_CODE),
+                "kerberos_tgt_requests": int(event_code == KERBEROS_TGT_EVENT_CODE),
+                "failed_kerberos_tgt": int(
+                    event_code == KERBEROS_TGT_EVENT_CODE and outcome == "failure"
+                ),
+                "kerberos_service_tickets": int(event_code == KERBEROS_TGS_EVENT_CODE),
+                "failed_kerberos_service_tickets": int(
+                    event_code == KERBEROS_TGS_EVENT_CODE and outcome == "failure"
+                ),
+                "kerberos_preauth_failures": int(event_code == KERBEROS_PREAUTH_FAIL_CODE),
+                "ntlm_validations": int(event_code == NTLM_VALIDATION_EVENT_CODE),
+                "failed_ntlm_validations": int(
+                    event_code == NTLM_VALIDATION_EVENT_CODE and outcome == "failure"
+                ),
+            }
+
+        # --------------------------------------------------
+        # C. EVENT ID 4624 / 4625: LOGON EVENTS
         # --------------------------------------------------
 
         logon_type_features = {

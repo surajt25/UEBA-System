@@ -4,6 +4,9 @@ Elasticsearch connection manager for UEBA-VELOX.
 Creates and manages a reusable authenticated Elasticsearch client.
 """
 
+import threading
+from typing import Optional
+
 from elasticsearch import Elasticsearch
 
 from config.settings import (
@@ -52,17 +55,45 @@ def create_es_client() -> Elasticsearch:
     return client
 
 
-# 2. SHARED ELASTICSEARCH CLIENT
+# 2. LAZY SHARED ELASTICSEARCH CLIENT
 
-# Other application modules can import this client.
-# The same client instance is reused across modules.
+_client_lock = threading.Lock()
+_es_client: Optional[Elasticsearch] = None
 
-es = create_es_client()
+
+def get_es_client() -> Elasticsearch:
+    """
+    Return the shared Elasticsearch client, creating it lazily on first use.
+    """
+
+    global _es_client
+
+    if _es_client is None:
+        with _client_lock:
+            if _es_client is None:
+                _es_client = create_es_client()
+
+    return _es_client
+
+
+class _LazyElasticsearchClient:
+    """
+    Proxy that defers Elasticsearch client initialization until attribute access.
+    Preserves backwards compatibility for modules importing `es`.
+    """
+
+    def __getattr__(self, name: str):
+        return getattr(get_es_client(), name)
+
+
+# Other application modules can import `es` or call `get_es_client()`.
+# Connection and credential validation occur lazily on first operation.
+es = _LazyElasticsearchClient()
 
 
 # 3. CONNECTION TEST
 
-def test_connection() -> bool:
+def test_connection(client: Optional[Elasticsearch] = None) -> bool:
     """
     Test Elasticsearch connectivity and authentication.
 
@@ -71,7 +102,8 @@ def test_connection() -> bool:
 
     try:
 
-        info = es.info()
+        target_client = client if client is not None else get_es_client()
+        info = target_client.info()
 
         print("\nELASTICSEARCH CONNECTION")
         print("=" * 50)
@@ -101,13 +133,16 @@ def test_connection() -> bool:
 
 def close_es_client() -> None:
     """
-    Explicitly close the shared client during
-    application shutdown.
+    Explicitly close the shared client during application shutdown.
     """
 
-    es.close()
+    global _es_client
 
-    print("Elasticsearch client closed.")
+    with _client_lock:
+        if _es_client is not None:
+            _es_client.close()
+            _es_client = None
+            print("Elasticsearch client closed.")
 
 
 # 5. EXECUTION ENTRY POINT

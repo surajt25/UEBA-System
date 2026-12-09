@@ -1,0 +1,231 @@
+import type {
+  AlertRecord,
+  AlertStatus,
+  AnalysisJob,
+  AnomalyEvidenceResponse,
+  AnomalyRecord,
+  AuthSession,
+  BaselineRecord,
+  DetectionCheckSpec,
+  EntityDetail,
+  EntityRow,
+  FeatureWindow,
+  IncidentRecord,
+  IpAnalyticsDetail,
+  IpAnalyticsRow,
+  OverviewResponse,
+  Severity,
+  SourceItem,
+  StatisticsResponse,
+  StoredHistoryRange,
+} from "../types/ueba";
+
+const TOKEN_STORAGE_KEY = "ueba_session_token";
+
+export function getStoredToken(): string {
+  return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? "";
+}
+
+export function setStoredToken(token: string): void {
+  if (token.trim()) {
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
+  } else {
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  }
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getStoredToken();
+  const headers = new Headers(init.headers);
+  headers.set("Content-Type", "application/json");
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const response = await fetch(path, { ...init, headers });
+  if (!response.ok) {
+    let detail = `Request failed (${response.status})`;
+    try {
+      const errBody = (await response.json()) as { detail?: string };
+      if (errBody.detail) {
+        detail = errBody.detail;
+      }
+    } catch {
+      // Ignore parse errors on non-JSON error responses.
+    }
+    throw new Error(detail);
+  }
+  return (await response.json()) as T;
+}
+
+export const uebaApi = {
+  health: () => requestJson<{ status: string; database_initialized: boolean }>("/api/v1/health"),
+  authMe: () => requestJson<AuthSession>("/api/v1/auth/me"),
+  overview: () => requestJson<OverviewResponse>("/api/v1/overview"),
+  statistics: (params: { start_time?: string; end_time?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.start_time) qs.set("start_time", params.start_time);
+    if (params.end_time) qs.set("end_time", params.end_time);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<StatisticsResponse>(`/api/v1/statistics${suffix}`);
+  },
+  sources: () => requestJson<{ sources: SourceItem[] }>("/api/v1/sources"),
+
+  entities: (params: {
+    entity_type?: string;
+    coarse_type?: string;
+    min_risk_score?: number;
+    search?: string;
+    sort_by?: string;
+    limit?: number;
+  } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.entity_type) qs.set("entity_type", params.entity_type);
+    if (params.coarse_type) qs.set("coarse_type", params.coarse_type);
+    if (params.min_risk_score !== undefined) qs.set("min_risk_score", String(params.min_risk_score));
+    if (params.search) qs.set("search", params.search);
+    if (params.sort_by) qs.set("sort_by", params.sort_by);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return requestJson<{ entities: EntityRow[]; count: number }>(`/api/v1/entities?${qs.toString()}`);
+  },
+
+  entityDetail: (entityHash: string) => requestJson<EntityDetail>(`/api/v1/entities/${entityHash}`),
+  entityTimeline: (
+    entityHash: string,
+    params: { start_time?: string; end_time?: string; limit?: number } = {}
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.start_time) qs.set("start_time", params.start_time);
+    if (params.end_time) qs.set("end_time", params.end_time);
+    if (params.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ entity_key_hash: string; timeline: Array<Record<string, unknown>> }>(
+      `/api/v1/entities/${entityHash}/timeline${suffix}`
+    );
+  },
+  entityFeatures: (
+    entityHash: string,
+    windowMinutes = 15,
+    params: { source_id?: string; start_time?: string; end_time?: string; limit?: number } = {}
+  ) => {
+    const qs = new URLSearchParams({ window_minutes: String(windowMinutes) });
+    if (params.source_id) qs.set("source_id", params.source_id);
+    if (params.start_time) qs.set("start_time", params.start_time);
+    if (params.end_time) qs.set("end_time", params.end_time);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return requestJson<{ entity_key_hash: string; window_minutes: number; windows: FeatureWindow[] }>(
+      `/api/v1/entities/${entityHash}/features?${qs.toString()}`
+    );
+  },
+  entityBaseline: (entityHash: string, windowMinutes = 15) =>
+    requestJson<{
+      entity_key_hash: string;
+      window_minutes: number;
+      baselines: BaselineRecord[];
+      peer_baselines?: BaselineRecord[];
+    }>(`/api/v1/entities/${entityHash}/baseline?window_minutes=${windowMinutes}`),
+
+  ips: (params: {
+    scope?: string;
+    search?: string;
+    sort_by?: string;
+    limit?: number;
+  } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.scope) qs.set("scope", params.scope);
+    if (params.search) qs.set("search", params.search);
+    if (params.sort_by) qs.set("sort_by", params.sort_by);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return requestJson<{ ips: IpAnalyticsRow[]; count: number }>(`/api/v1/ips?${qs.toString()}`);
+  },
+
+  ipDetail: (
+    entityHash: string,
+    params: { start_time?: string; end_time?: string; limit?: number } = {}
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.start_time) qs.set("start_time", params.start_time);
+    if (params.end_time) qs.set("end_time", params.end_time);
+    if (params.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<IpAnalyticsDetail>(`/api/v1/ips/${entityHash}${suffix}`);
+  },
+
+  anomalies: (params: { severity?: Severity; detector_type?: string; limit?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.severity) qs.set("severity", params.severity);
+    if (params.detector_type) qs.set("detector_type", params.detector_type);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return requestJson<{ anomalies: AnomalyRecord[]; count: number }>(`/api/v1/anomalies?${qs.toString()}`);
+  },
+  anomalyEvidence: (
+    anomalyId: string,
+    params: { page_size?: number; search_after?: string } = {}
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.page_size) qs.set("page_size", String(params.page_size));
+    if (params.search_after) qs.set("search_after", params.search_after);
+    return requestJson<AnomalyEvidenceResponse>(
+      `/api/v1/anomalies/${anomalyId}/evidence?${qs.toString()}`
+    );
+  },
+
+  alerts: (params: { status?: AlertStatus; severity?: Severity; limit?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set("status", params.status);
+    if (params.severity) qs.set("severity", params.severity);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return requestJson<{ alerts: AlertRecord[]; count: number }>(`/api/v1/alerts?${qs.toString()}`);
+  },
+  alertDetail: (alertId: string) => requestJson<AlertRecord>(`/api/v1/alerts/${alertId}`),
+  updateAlertStatus: (alertId: string, status: AlertStatus, comment?: string) =>
+    requestJson<AlertRecord>(`/api/v1/alerts/${alertId}/status`, {
+      method: "POST",
+      body: JSON.stringify({ status, comment: comment || undefined }),
+    }),
+  addAlertComment: (alertId: string, comment: string) =>
+    requestJson<{ comment_id: string }>(`/api/v1/alerts/${alertId}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ comment }),
+    }),
+
+  incidents: () => requestJson<{ incidents: IncidentRecord[]; count: number }>("/api/v1/incidents"),
+  incidentDetail: (incidentId: string) => requestJson<IncidentRecord>(`/api/v1/incidents/${incidentId}`),
+  updateIncidentStatus: (incidentId: string, status: AlertStatus, note?: string) =>
+    requestJson<IncidentRecord>(`/api/v1/incidents/${incidentId}/status`, {
+      method: "POST",
+      body: JSON.stringify({ status, note: note || undefined }),
+    }),
+
+  analysisChecks: () =>
+    requestJson<{ checks: DetectionCheckSpec[] }>("/api/v1/analysis/checks"),
+  storedHistoryRange: (sourceIds?: string[]) => {
+    const qs = new URLSearchParams();
+    if (sourceIds && sourceIds.length > 0) qs.set("source_ids", sourceIds.join(","));
+    return requestJson<StoredHistoryRange>(`/api/v1/analysis/stored-range?${qs.toString()}`);
+  },
+  runAnalysis: (payload: {
+    source_ids?: string[];
+    mode?: "recent" | "historical_hunt";
+    checks?: string[];
+    lookback_days?: number;
+    baseline_days?: number;
+    start_time?: string;
+    end_time?: string;
+    slice_hours?: number;
+    overlap_minutes?: number;
+    incremental?: boolean;
+    window_minutes?: number;
+    rescore_only?: boolean;
+    query_strategy?: "auto" | "aggregation_first" | "events_pit";
+    enforce_retention?: boolean;
+  }) =>
+    requestJson<AnalysisJob>("/api/v1/analysis/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listAnalysis: () => requestJson<{ runs: AnalysisJob[] }>("/api/v1/analysis"),
+  getAnalysis: (analysisId: string) => requestJson<AnalysisJob>(`/api/v1/analysis/${analysisId}`),
+  cancelAnalysis: (analysisId: string) =>
+    requestJson<AnalysisJob>(`/api/v1/analysis/${analysisId}/cancel`, { method: "POST" }),
+};

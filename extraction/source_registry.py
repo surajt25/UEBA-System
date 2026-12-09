@@ -26,6 +26,8 @@ class LogSource:
     priority: str = "medium"
     enabled: bool = True
     coverage_note: Optional[str] = None
+    default_fields: tuple[str, ...] = ()
+    default_event_codes: tuple[str, ...] = ()
 
 
 # 2. CENTRAL SOURCE REGISTRY
@@ -44,7 +46,39 @@ SOURCE_REGISTRY = {
             "Mixed Windows Security telemetry. "
             "Filter event IDs and categories to isolate "
             "authentication events."
-        )
+        ),
+        default_fields=(
+            "@timestamp",
+            "event.code",
+            "event.category",
+            "event.action",
+            "event.outcome",
+            "host.name",
+            "host.hostname",
+            "user.name",
+            "user.domain",
+            "source.ip",
+            "source.port",
+            "destination.ip",
+            "destination.port",
+            "network.transport",
+            "network.direction",
+            "winlog.event_data.TargetUserName",
+            "winlog.event_data.TargetDomainName",
+            "winlog.event_data.TargetLogonId",
+            "winlog.event_data.SubjectUserName",
+            "winlog.event_data.SubjectDomainName",
+            "winlog.event_data.SubjectLogonId",
+            "winlog.event_data.LogonType",
+            "winlog.event_data.Status",
+            "winlog.event_data.SubStatus",
+            "winlog.event_data.IpAddress",
+            "winlog.event_data.WorkstationName",
+        ),
+        default_event_codes=(
+            "4624", "4625", "4634", "4647", "4648",
+            "4672", "4768", "4769", "4771", "4776",
+        ),
     ),
 
     "active_directory": LogSource(
@@ -74,7 +108,16 @@ SOURCE_REGISTRY = {
             "Windows process creation, network connections, "
             "DNS queries and other system activities."
         ),
-        priority="critical"
+        priority="critical",
+        default_fields=(
+            "@timestamp",
+            "event.code",
+            "event.action",
+            "host.name",
+            "host.id",
+            "winlog.event_data",
+        ),
+        default_event_codes=("1", "3", "11", "22"),
     ),
 
     "dns_server": LogSource(
@@ -110,7 +153,8 @@ SOURCE_REGISTRY = {
         data_stream="logs-windows.powershell_operational-default",
         category="process",
         description="PowerShell script and command execution events.",
-        priority="high"
+        priority="high",
+        default_event_codes=("4104",),
     ),
 
 
@@ -127,6 +171,22 @@ SOURCE_REGISTRY = {
         coverage_note=(
             "File integrity events do not necessarily provide "
             "file read or access activity."
+        ),
+        default_fields=(
+            "@timestamp",
+            "event.category",
+            "event.type",
+            "event.action",
+            "event.outcome",
+            "host.name",
+            "host.id",
+            "user.name",
+            "user.id",
+            "process.name",
+            "process.pid",
+            "process.executable",
+            "file.path",
+            "file.size",
         )
     ),
 

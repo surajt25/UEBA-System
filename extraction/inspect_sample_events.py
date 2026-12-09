@@ -79,13 +79,36 @@ def inspect_samples():
 
             document = hits[0]["_source"]
 
-            print("\nDocument ID:", hits[0]["_id"])
+            print("\nDocument ID: [REDACTED]")
             print("Available top-level fields:")
 
-            for field in document:
+            for field in sorted(document):
                 print(" -", field)
 
-            print("\nEvent details:")
+            print("\nRedacted event schema summary:")
+
+            sensitive_top_level = {
+                "user",
+                "source",
+                "destination",
+            }
+            sensitive_winlog_keys = {
+                "TargetUserName",
+                "TargetDomainName",
+                "TargetUserSid",
+                "TargetLogonId",
+                "SubjectUserName",
+                "SubjectDomainName",
+                "SubjectUserSid",
+                "SubjectLogonId",
+                "User",
+                "IpAddress",
+                "WorkstationName",
+                "CommandLine",
+                "ParentCommandLine",
+                "ScriptBlockText",
+                "Hashes",
+            }
 
             for field in [
                 "@timestamp",
@@ -99,15 +122,38 @@ def inspect_samples():
                 "network",
                 "winlog"
             ]:
-                if field in document:
-                    print(
-                        f"\n{field}:",
-                        json.dumps(
-                            document[field],
-                            indent=2,
-                            default=str
-                        )[:1500]
-                    )
+                if field not in document:
+                    continue
+
+                if field in sensitive_top_level and isinstance(document[field], dict):
+                    print(f"\n{field} keys:", sorted(document[field].keys()))
+                    continue
+
+                if field == "host" and isinstance(document[field], dict):
+                    print("\nhost keys:", sorted(document[field].keys()))
+                    continue
+
+                if field == "winlog" and isinstance(document[field], dict):
+                    ed = document[field].get("event_data", {})
+                    if isinstance(ed, dict):
+                        redacted_ed = {
+                            k: ("[REDACTED]" if k in sensitive_winlog_keys else v)
+                            for k, v in ed.items()
+                        }
+                        print(
+                            "\nwinlog.event_data:",
+                            json.dumps(redacted_ed, indent=2, default=str)[:1500],
+                        )
+                    continue
+
+                print(
+                    f"\n{field}:",
+                    json.dumps(
+                        document[field],
+                        indent=2,
+                        default=str
+                    )[:1500]
+                )
 
         except Exception as error:
 

@@ -8,13 +8,15 @@ SQLite stores ingestion metadata only.
 Original security logs remain in Elasticsearch.
 """
 
+import json
 import logging
 import sqlite3
+import threading
 import uuid
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Sequence
 
 from config.settings import settings
 
@@ -48,6 +50,7 @@ class CheckpointManager:
 
         connection.row_factory = sqlite3.Row
 
+        connection.execute("PRAGMA busy_timeout = 30000")
         connection.execute("PRAGMA foreign_keys = ON")
 
         return connection
@@ -55,6 +58,9 @@ class CheckpointManager:
     def initialize_database(self):
 
         with self._connect() as connection:
+            if str(self.db_path) != ":memory:":
+                connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute("PRAGMA synchronous = NORMAL")
 
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS ingestion_checkpoints (
@@ -100,6 +106,35 @@ class CheckpointManager:
                 idx_ingestion_runs_source
 
                 ON ingestion_runs(source_id)
+            """)
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS analysis_coverage (
+                    source_id TEXT NOT NULL,
+                    feature_version TEXT NOT NULL,
+                    detector_id TEXT NOT NULL,
+                    slice_start TEXT NOT NULL,
+                    slice_end TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    events_matched INTEGER NOT NULL DEFAULT 0,
+                    buckets_written INTEGER NOT NULL DEFAULT 0,
+                    missing_fields_json TEXT NOT NULL DEFAULT '[]',
+                    last_error TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (
+                        source_id,
+                        feature_version,
+                        detector_id,
+                        slice_start,
+                        slice_end
+                    )
+                )
+            """)
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_analysis_coverage_lookup
+                ON analysis_coverage(source_id, feature_version, detector_id, slice_start, slice_end)
             """)
 
         logger.info(
@@ -367,7 +402,316 @@ class CheckpointManager:
 
         return [dict(row) for row in rows]
 
+    # 4B. INTERVAL COVERAGE TRACKING (MULTI-RANGE BACKFILL & RETRY)
 
-# 5. DEFAULT CHECKPOINT MANAGER
+    COVERED_SLICE_STATUSES = frozenset({"completed", "empty_verified"})
+    VALID_COVERAGE_STATUSES = frozenset({
+        "completed",
+        "empty_verified",
+        "incomplete",
+        "partial",
+        "failed",
+        "cancelled",
+    })
 
-checkpoint_manager = CheckpointManager()
+    @staticmethod
+    def _ensure_utc(value: datetime | str, field_name: str) -> datetime:
+        if isinstance(value, str):
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        elif isinstance(value, datetime):
+            dt = value
+        else:
+            raise ValueError(f"{field_name} must be a timezone-aware datetime or ISO string.")
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            raise ValueError(f"{field_name} must be timezone-aware.")
+        return dt.astimezone(timezone.utc)
+
+    def record_coverage(
+        self,
+        source_id: str,
+        feature_version: str,
+        detector_id: str,
+        slice_start: datetime | str,
+        slice_end: datetime | str,
+        status: str,
+        events_matched: int = 0,
+        buckets_written: int = 0,
+        missing_fields: Sequence[str] = (),
+        last_error: Optional[str] = None,
+    ) -> None:
+        """Persist completion/partial/empty status for one half-open UTC slice [slice_start, slice_end)."""
+
+        clean_status = status.strip().lower()
+        if clean_status not in self.VALID_COVERAGE_STATUSES:
+            raise ValueError(f"Invalid coverage status: {status}")
+
+        start_utc = self._ensure_utc(slice_start, "slice_start")
+        end_utc = self._ensure_utc(slice_end, "slice_end")
+        if start_utc >= end_utc:
+            raise ValueError("slice_start must be strictly earlier than slice_end.")
+
+        s_iso = start_utc.isoformat()
+        e_iso = end_utc.isoformat()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        missing_json = json.dumps(sorted({str(f) for f in missing_fields if f}))
+        err_val = str(last_error)[:500] if last_error else None
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if clean_status in self.COVERED_SLICE_STATUSES:
+                # Clear superseded incomplete/failed rows strictly contained in this verified slice.
+                connection.execute("""
+                    DELETE FROM analysis_coverage
+                    WHERE source_id = ?
+                      AND feature_version = ?
+                      AND detector_id = ?
+                      AND status NOT IN ('completed', 'empty_verified')
+                      AND slice_start >= ?
+                      AND slice_end <= ?
+                """, (source_id, feature_version, detector_id, s_iso, e_iso))
+
+            connection.execute("""
+                INSERT INTO analysis_coverage (
+                    source_id, feature_version, detector_id,
+                    slice_start, slice_end, status,
+                    events_matched, buckets_written, missing_fields_json,
+                    last_error, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (source_id, feature_version, detector_id, slice_start, slice_end)
+                DO UPDATE SET
+                    status = excluded.status,
+                    events_matched = excluded.events_matched,
+                    buckets_written = excluded.buckets_written,
+                    missing_fields_json = excluded.missing_fields_json,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at
+            """, (
+                source_id,
+                feature_version,
+                detector_id,
+                s_iso,
+                e_iso,
+                clean_status,
+                max(0, int(events_matched)),
+                max(0, int(buckets_written)),
+                missing_json,
+                err_val,
+                now_iso,
+            ))
+
+    def get_coverage(
+        self,
+        source_id: str,
+        feature_version: str,
+        detector_id: str,
+        range_start: Optional[datetime | str] = None,
+        range_end: Optional[datetime | str] = None,
+    ) -> list[dict[str, Any]]:
+        """List stored coverage records optionally overlapping [range_start, range_end)."""
+
+        clauses = ["source_id = ?", "feature_version = ?", "detector_id = ?"]
+        params: list[Any] = [source_id, feature_version, detector_id]
+        if range_start is not None:
+            clauses.append("slice_end > ?")
+            params.append(self._ensure_utc(range_start, "range_start").isoformat())
+        if range_end is not None:
+            clauses.append("slice_start < ?")
+            params.append(self._ensure_utc(range_end, "range_end").isoformat())
+
+        with self._connect() as connection:
+            rows = connection.execute(f"""
+                SELECT *
+                FROM analysis_coverage
+                WHERE {' AND '.join(clauses)}
+                ORDER BY slice_start ASC
+            """, tuple(params)).fetchall()
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["missing_fields"] = json.loads(item.pop("missing_fields_json") or "[]")
+            except Exception:
+                item["missing_fields"] = []
+            results.append(item)
+        return results
+
+    @staticmethod
+    def _merge_intervals(
+        intervals: list[tuple[datetime, datetime]]
+    ) -> list[tuple[datetime, datetime]]:
+        if not intervals:
+            return []
+        ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
+        merged: list[tuple[datetime, datetime]] = [ordered[0]]
+        for s, e in ordered[1:]:
+            prev_s, prev_e = merged[-1]
+            if s <= prev_e:
+                merged[-1] = (prev_s, max(prev_e, e))
+            else:
+                merged.append((s, e))
+        return merged
+
+    def plan_slices(
+        self,
+        source_id: str,
+        feature_version: str,
+        detector_id: str,
+        range_start: datetime,
+        range_end: datetime,
+        slice_hours: Optional[int] = 24,
+        overlap_minutes: int = 15,
+        use_existing_coverage: bool = True,
+        always_reprocess_tail_overlap: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Compute uncovered / incomplete half-open slices across [range_start, range_end)
+        without treating a high-watermark checkpoint as proof of historical coverage.
+        """
+
+        req_start = self._ensure_utc(range_start, "range_start")
+        req_end = self._ensure_utc(range_end, "range_end")
+        if req_start >= req_end:
+            raise ValueError("range_start must be earlier than range_end.")
+
+        rows = (
+            self.get_coverage(source_id, feature_version, detector_id, req_start, req_end)
+            if use_existing_coverage
+            else []
+        )
+
+        covered_raw: list[tuple[datetime, datetime]] = []
+        incomplete_raw: list[tuple[datetime, datetime]] = []
+        empty_verified_count = 0
+        for r in rows:
+            s = max(req_start, self._ensure_utc(r["slice_start"], "slice_start"))
+            e = min(req_end, self._ensure_utc(r["slice_end"], "slice_end"))
+            if s >= e:
+                continue
+            if r["status"] in self.COVERED_SLICE_STATUSES:
+                covered_raw.append((s, e))
+                if r["status"] == "empty_verified":
+                    empty_verified_count += 1
+            else:
+                incomplete_raw.append((s, e))
+
+        merged_covered = self._merge_intervals(covered_raw)
+
+        # If new time extends past previous max_covered_end (or tail overlap forced),
+        # carve out a bounded overlap window at the trailing covered boundary for late events.
+        overlap_delta = timedelta(minutes=max(0, int(overlap_minutes)))
+        effective_covered: list[tuple[datetime, datetime]] = []
+        overlap_cut_start: Optional[datetime] = None
+        if merged_covered and overlap_delta > timedelta(0):
+            last_cov_start, last_cov_end = merged_covered[-1]
+            if always_reprocess_tail_overlap or req_end > last_cov_end:
+                overlap_cut_start = max(req_start, last_cov_end - overlap_delta)
+
+        for s, e in merged_covered:
+            if overlap_cut_start is not None and e > overlap_cut_start:
+                if s < overlap_cut_start:
+                    effective_covered.append((s, overlap_cut_start))
+            else:
+                effective_covered.append((s, e))
+
+        # Subtract effective_covered from [req_start, req_end) to yield exact gaps.
+        gaps: list[tuple[datetime, datetime]] = []
+        cursor = req_start
+        for cs, ce in effective_covered:
+            if cursor < cs:
+                gaps.append((cursor, cs))
+            if cursor < ce:
+                cursor = ce
+        if cursor < req_end:
+            gaps.append((cursor, req_end))
+
+        merged_incomplete = self._merge_intervals(incomplete_raw)
+
+        def _classify_reason(gs: datetime, ge: datetime) -> str:
+            for inc_s, inc_e in merged_incomplete:
+                if gs < inc_e and ge > inc_s:
+                    return "retry_incomplete"
+            if overlap_cut_start is not None and gs >= overlap_cut_start:
+                return "overlap_refresh"
+            return "missing"
+
+        chunk_delta = (
+            timedelta(hours=slice_hours)
+            if slice_hours is not None and slice_hours > 0
+            else None
+        )
+        pending_slices: list[dict[str, Any]] = []
+        for gs, ge in gaps:
+            reason = _classify_reason(gs, ge)
+            if chunk_delta is None or (ge - gs) <= chunk_delta:
+                pending_slices.append({
+                    "slice_start": gs.isoformat(),
+                    "slice_end": ge.isoformat(),
+                    "reason": reason,
+                })
+            else:
+                sub_cursor = gs
+                while sub_cursor < ge:
+                    sub_end = min(ge, sub_cursor + chunk_delta)
+                    pending_slices.append({
+                        "slice_start": sub_cursor.isoformat(),
+                        "slice_end": sub_end.isoformat(),
+                        "reason": _classify_reason(sub_cursor, sub_end),
+                    })
+                    sub_cursor = sub_end
+
+        return {
+            "source_id": source_id,
+            "feature_version": feature_version,
+            "detector_id": detector_id,
+            "range_start": req_start.isoformat(),
+            "range_end": req_end.isoformat(),
+            "reused_intervals": [
+                {"slice_start": s.isoformat(), "slice_end": e.isoformat()}
+                for s, e in effective_covered
+            ],
+            "pending_slices": pending_slices,
+            "empty_verified_slices": empty_verified_count,
+            "incomplete_prior_slices": len(merged_incomplete),
+        }
+
+    def purge_coverage_before(self, cutoff: datetime | str) -> int:
+        cutoff_iso = self._ensure_utc(cutoff, "cutoff").isoformat()
+        with self._connect() as connection:
+            cur = connection.execute(
+                "DELETE FROM analysis_coverage WHERE slice_end < ?",
+                (cutoff_iso,),
+            )
+            return int(cur.rowcount)
+
+
+# 5. LAZY DEFAULT CHECKPOINT MANAGER
+
+_manager_lock = threading.Lock()
+_default_checkpoint_manager: Optional[CheckpointManager] = None
+
+
+def get_checkpoint_manager() -> CheckpointManager:
+    """
+    Return the shared CheckpointManager, initializing SQLite lazily on first use.
+    """
+
+    global _default_checkpoint_manager
+
+    if _default_checkpoint_manager is None:
+        with _manager_lock:
+            if _default_checkpoint_manager is None:
+                _default_checkpoint_manager = CheckpointManager()
+
+    return _default_checkpoint_manager
+
+
+class _LazyCheckpointManager:
+    """Proxy that defers CheckpointManager database initialization until used."""
+
+    def __getattr__(self, name: str):
+        return getattr(get_checkpoint_manager(), name)
+
+
+checkpoint_manager = _LazyCheckpointManager()

@@ -13,17 +13,20 @@ Phase 4 Regression & Integration Test Suite for UEBA-VELOX:
 from collections.abc import Mapping
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
 from api.main import create_app
 from api.services.analysis_runner import AnalysisRunner, AnalysisScope
+from config import settings as settings_module
+from config.settings import AppConfig, FeatureStoreConfig, IdentityVaultConfig
 from entities.entity_registry import EntityRegistry
 from entities.entity_relationships import EntityRelationshipEngine
 from entities.entity_resolver import EntityResolver
@@ -579,7 +582,16 @@ class TestHistoricalHuntAndAggregation(unittest.TestCase):
                 "sysmon_windows": ["@timestamp", "host.name"],
             },
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = AppConfig(
+            environment="development",
+            feature_store=FeatureStoreConfig(hmac_key=TEST_HMAC_KEY),
+            identity_vault=IdentityVaultConfig(
+                enabled=True,
+                encryption_key=hashlib.sha256(b"ueba-hist-hunt-test-vault-enc-key").digest().hex(),
+                active_key_id="hist-hunt-key-01",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(settings_module, "settings", cfg):
             db = Path(tmpdir) / "multi.db"
             cp = Path(tmpdir) / "mcp.db"
             app = create_app(

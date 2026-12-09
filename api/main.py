@@ -24,7 +24,8 @@ from api.middleware.security import (
 from api.routes.v1 import build_v1_router
 from api.services.analysis_runner import AnalysisRunner
 from api.services.analytics_queries import AnalyticsQueryService
-from config.settings import settings
+import config.settings as _settings_module
+from config.settings import settings, validate_identity_vault_config
 from detection.anomaly_explainer import AnomalyStore
 from entities.identity_vault import IdentityVault
 
@@ -88,12 +89,18 @@ def create_app(
     )
 
     resolved_hmac = hmac_key if hmac_key is not None else settings.feature_store.hmac_key
+    active_vault_key, _, _ = validate_identity_vault_config()
     identity_vault = (
         IdentityVault(
             hmac_key=resolved_hmac,
             db_path=db_path.with_name(f"{db_path.stem}_identity_vault.db"),
         )
-        if isinstance(resolved_hmac, str) and len(resolved_hmac.encode("utf-8")) >= 32
+        if (
+            _settings_module.settings.identity_vault.enabled
+            and active_vault_key is not None
+            and isinstance(resolved_hmac, str)
+            and len(resolved_hmac.encode("utf-8")) >= 32
+        )
         else None
     )
 

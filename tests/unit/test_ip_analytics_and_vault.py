@@ -6,22 +6,26 @@ and RBAC label masking on /api/v1/ips & /api/v1/overview.
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import hashlib
 from pathlib import Path
 import sqlite3
 import tempfile
 import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
 from api.main import create_app
+from config import settings as settings_module
+from config.settings import AppConfig, FeatureStoreConfig, IdentityVaultConfig
 from detection.rule_engine import RuleConfig, RuleEngine
 from entities.identity_vault import IdentityVault
 from features.network_endpoint import NetworkEndpointFeatureExtractor
 from normalization.ecs_mapper import NormalizedEvent
 
 TEST_HMAC_KEY = "ueba-velox-ip-vault-test-hmac-key-32bytes!"
+TEST_VAULT_ENC_KEY = hashlib.sha256(b"ueba-ip-analytics-test-vault-enc-key").digest().hex()
 ADMIN_TOK = "admin-ip-test-tok-123456"
 ANALYST_TOK = "analyst-ip-test-tok-123456"
 VIEWER_TOK = "viewer-ip-test-tok-123456"
@@ -32,29 +36,42 @@ class TestIPAnalyticsAndVault(unittest.TestCase):
     def test_identity_vault_encrypts_labels_and_supports_search(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             vault_db = Path(tmpdir) / "vault.db"
-            vault = IdentityVault(hmac_key=TEST_HMAC_KEY, db_path=vault_db)
-            vault.record_labels_batch([
-                ("93.184.216.42", "network_endpoint", "network", {"is_internal": False}),
-                ("velox\\svc_backup", "service_account", "user", {"has_domain": True}),
-            ])
+            cfg = AppConfig(
+                environment="development",
+                feature_store=FeatureStoreConfig(hmac_key=TEST_HMAC_KEY),
+                identity_vault=IdentityVaultConfig(
+                    enabled=True,
+                    encryption_key=TEST_VAULT_ENC_KEY,
+                    active_key_id="ip-test-key-01",
+                ),
+            )
+            with patch.object(settings_module, "settings", cfg):
+                vault = IdentityVault(hmac_key=TEST_HMAC_KEY, db_path=vault_db)
+                vault.record_labels_batch([
+                    ("93.184.216.42", "network_endpoint", "network", {"is_internal": False}),
+                    ("velox\\svc_backup", "service_account", "user", {"has_domain": True}),
+                ])
 
-            ip_hash = vault.hash_entity("93.184.216.42")
-            user_hash = vault.hash_entity("velox\\svc_backup")
+                ip_hash = vault.hash_entity("93.184.216.42")
+                user_hash = vault.hash_entity("velox\\svc_backup")
 
-            # Raw labels must never appear plaintext in SQLite
-            with closing(sqlite3.connect(vault_db)) as conn:
-                dump = str(conn.execute("SELECT * FROM entity_identity_vault").fetchall())
-            self.assertNotIn("93.184.216.42", dump)
-            self.assertNotIn("svc_backup", dump)
+                # Raw labels must never appear plaintext in SQLite, and new tokens must use v2:
+                with closing(sqlite3.connect(vault_db)) as conn:
+                    rows = conn.execute("SELECT encrypted_label FROM entity_identity_vault").fetchall()
+                    dump = str(rows)
+                self.assertNotIn("93.184.216.42", dump)
+                self.assertNotIn("svc_backup", dump)
+                for (tok,) in rows:
+                    self.assertTrue(tok.startswith("v2:ip-test-key-01:"))
 
-            resolved = vault.resolve_labels([ip_hash, user_hash])
-            self.assertEqual(resolved[ip_hash]["label"], "93.184.216.42")
-            self.assertFalse(resolved[ip_hash]["metadata"]["is_internal"])
-            self.assertEqual(resolved[user_hash]["label"], "velox\\svc_backup")
+                resolved = vault.resolve_labels([ip_hash, user_hash])
+                self.assertEqual(resolved[ip_hash]["label"], "93.184.216.42")
+                self.assertFalse(resolved[ip_hash]["metadata"]["is_internal"])
+                self.assertEqual(resolved[user_hash]["label"], "velox\\svc_backup")
 
-            matches = vault.search_hashes("184.216.42", coarse_type="network")
-            self.assertIn(ip_hash, matches)
-            self.assertNotIn(user_hash, matches)
+                matches = vault.search_hashes("184.216.42", coarse_type="network")
+                self.assertIn(ip_hash, matches)
+                self.assertNotIn(user_hash, matches)
 
     def test_network_endpoint_extractor_and_ip_rules_with_mitre(self):
         ext = NetworkEndpointFeatureExtractor()
@@ -146,7 +163,16 @@ class TestIPAnalyticsAndVault(unittest.TestCase):
             {"pit_id": "pit-ip", "hits": {"hits": []}},
         ]
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = AppConfig(
+            environment="development",
+            feature_store=FeatureStoreConfig(hmac_key=TEST_HMAC_KEY),
+            identity_vault=IdentityVaultConfig(
+                enabled=True,
+                encryption_key=TEST_VAULT_ENC_KEY,
+                active_key_id="ip-test-key-01",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(settings_module, "settings", cfg):
             db_path = Path(tmpdir) / "analytics.db"
             cp_path = Path(tmpdir) / "cp.db"
             app = create_app(

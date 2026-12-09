@@ -28,7 +28,8 @@ from baselines.adaptive_updater import (
     parse_utc_datetime,
 )
 from baselines.baseline_engine import BaselineEngine, BaselineLevel, EntityBaseline
-from config.settings import settings
+import config.settings as _settings_module
+from config.settings import settings, validate_identity_vault_config
 from detection.anomaly_explainer import AnomalyFinding, AnomalyStore, extract_feature_vector
 from detection.detector_registry import (
     ALL_CHECK_IDS,
@@ -219,13 +220,20 @@ class AnalysisRunner:
         self.es_client = es_client
         if identity_vault is not None:
             self.identity_vault = identity_vault
-        elif isinstance(self.hmac_key, str) and len(self.hmac_key.encode("utf-8")) >= 32:
-            vault_path = self.analytics_db_path.with_name(
-                f"{self.analytics_db_path.stem}_identity_vault.db"
-            )
-            self.identity_vault = IdentityVault(hmac_key=self.hmac_key, db_path=vault_path)
         else:
-            self.identity_vault = None
+            active_vault_key, _, _ = validate_identity_vault_config()
+            if (
+                _settings_module.settings.identity_vault.enabled
+                and active_vault_key is not None
+                and isinstance(self.hmac_key, str)
+                and len(self.hmac_key.encode("utf-8")) >= 32
+            ):
+                vault_path = self.analytics_db_path.with_name(
+                    f"{self.analytics_db_path.stem}_identity_vault.db"
+                )
+                self.identity_vault = IdentityVault(hmac_key=self.hmac_key, db_path=vault_path)
+            else:
+                self.identity_vault = None
         self._lock = threading.Lock()
         self._active_sources: set[str] = set()
         self._cancel_events: dict[str, threading.Event] = {}

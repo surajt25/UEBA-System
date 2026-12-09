@@ -179,6 +179,12 @@ class RetentionManager:
                     (cutoffs["entities"],),
                 )
 
+            if self._table_exists(conn, "processed_relationship_events"):
+                conn.execute(
+                    "DELETE FROM processed_relationship_events WHERE event_timestamp < ?",
+                    (cutoffs["processed"],),
+                )
+
             if self._table_exists(conn, "analysis_coverage"):
                 conn.execute(
                     "DELETE FROM analysis_coverage WHERE slice_end < ?",

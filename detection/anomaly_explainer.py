@@ -185,7 +185,8 @@ class AnomalyStore:
                     feature_deviations_json TEXT NOT NULL,
                     baseline_comparison_json TEXT NOT NULL,
                     detected_at TEXT NOT NULL,
-                    first_detected_at TEXT
+                    first_detected_at TEXT,
+                    score_updated_at TEXT
                 )
             """)
             conn.execute("""
@@ -205,6 +206,9 @@ class AnomalyStore:
             if "first_detected_at" not in cols:
                 # Leave historical rows NULL; original availability timestamps cannot be reliably reconstructed.
                 conn.execute("ALTER TABLE anomalies ADD COLUMN first_detected_at TEXT")
+            if "score_updated_at" not in cols:
+                # Leave historical rows NULL; score persistence timestamps cannot be reliably reconstructed.
+                conn.execute("ALTER TABLE anomalies ADD COLUMN score_updated_at TEXT")
             conn.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_anomalies_finding_key
                 ON anomalies(finding_key)
@@ -233,9 +237,9 @@ class AnomalyStore:
                         entity_type, entity_key_hash, window_start, window_end,
                         severity, score, confidence, reason,
                         feature_deviations_json, baseline_comparison_json,
-                        detected_at, first_detected_at
+                        detected_at, first_detected_at, score_updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(finding_key) WHERE finding_key IS NOT NULL
                     DO UPDATE SET
                         severity = excluded.severity,
@@ -244,7 +248,14 @@ class AnomalyStore:
                         reason = excluded.reason,
                         feature_deviations_json = excluded.feature_deviations_json,
                         baseline_comparison_json = excluded.baseline_comparison_json,
-                        detected_at = excluded.detected_at
+                        detected_at = excluded.detected_at,
+                        score_updated_at = CASE
+                            WHEN ABS(anomalies.score - excluded.score) > 1e-9
+                              OR ABS(anomalies.confidence - excluded.confidence) > 1e-9
+                              OR anomalies.severity != excluded.severity
+                            THEN excluded.score_updated_at
+                            ELSE anomalies.score_updated_at
+                        END
                 """, (
                     f.anomaly_id,
                     fkey,
@@ -263,6 +274,7 @@ class AnomalyStore:
                     json.dumps(f.baseline_comparison),
                     f.detected_at,
                     f.first_detected_at if f.first_detected_at is not None else persisted_now_iso,
+                    persisted_now_iso,
                 ))
         return len(findings)
 

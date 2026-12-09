@@ -514,6 +514,7 @@ class AnalysisRunner:
         audit_by_alert_id: dict[str, list[tuple[datetime, str]]] = {}
         warnings: dict[str, int] = {
             "unknown_anomaly_availability": 0,
+            "unknown_anomaly_score_version": 0,
             "unknown_alert_history": 0,
             "skipped_unbounded_legacy_alerts": 0,
         }
@@ -845,6 +846,7 @@ class AnalysisRunner:
             "score_range_end": score_end_iso,
             "historical_replay_warnings": {
                 "unknown_anomaly_availability": 0,
+                "unknown_anomaly_score_version": 0,
                 "unknown_alert_history": 0,
                 "skipped_unbounded_legacy_alerts": 0,
             },
@@ -1800,15 +1802,74 @@ class AnalysisRunner:
                                 reference_time=score_end_dt,
                             )
 
+                historical_anoms, hist_risk_stats = risk_scorer.load_eligible_historical_anomalies(
+                    entity_key_hash=entity_hash,
+                    entity_type=entity_type,
+                    reference_time=score_end_dt,
+                    replay_mode=scope.baseline_replay_mode,
+                )
+                if hist_risk_stats.get("unknown_anomaly_score_version", 0) > 0:
+                    risk_meta["warnings"]["unknown_anomaly_score_version"] += int(
+                        hist_risk_stats["unknown_anomaly_score_version"]
+                    )
+
                 if entity_anomalies:
                     anom_store.save_findings(entity_anomalies)
                     anomalies_detected += len(entity_anomalies)
 
+                # Resolve false-positive anomaly IDs for current-run findings cleanly so rescoring excludes FPs
+                fp_excluded_count = int(hist_risk_stats.get("excluded_false_positives", 0))
+                current_fp_aids: set[str] = set()
+                if entity_anomalies:
+                    alerts_by_aid = risk_meta["alerts_by_anomaly_id"]
+                    audit_by_aid = risk_meta["audit_by_alert_id"]
+                    for curr_anom in entity_anomalies:
+                        for al in alerts_by_aid.get(curr_anom.anomaly_id, ()):
+                            st = self._reconstruct_alert_status_at(
+                                al,
+                                score_end_dt,
+                                scope.baseline_replay_mode,
+                                audit_by_aid,
+                            )
+                            if st == "false_positive":
+                                current_fp_aids.add(curr_anom.anomaly_id)
+                                break
+
+                merged_risk_map: dict[str, AnomalyFinding] = {}
+                for h_anom in historical_anoms:
+                    hk = AnomalyFinding.compute_finding_key(
+                        h_anom.detector_type,
+                        h_anom.anomaly_type,
+                        h_anom.source_id,
+                        h_anom.entity_type,
+                        h_anom.entity_key_hash,
+                        h_anom.window_start,
+                        h_anom.window_end,
+                    )
+                    merged_risk_map[hk] = h_anom
+                for c_anom in entity_anomalies:
+                    if c_anom.anomaly_id in current_fp_aids:
+                        if all(h.anomaly_id != c_anom.anomaly_id for h in historical_anoms):
+                            fp_excluded_count += 1
+                        continue
+                    ck = AnomalyFinding.compute_finding_key(
+                        c_anom.detector_type,
+                        c_anom.anomaly_type,
+                        c_anom.source_id,
+                        c_anom.entity_type,
+                        c_anom.entity_key_hash,
+                        c_anom.window_start,
+                        c_anom.window_end,
+                    )
+                    merged_risk_map[ck] = c_anom
+
                 assessment = risk_scorer.score_entity(
                     entity_type=entity_type,
                     entity_key_hash=entity_hash,
-                    anomalies=entity_anomalies,
+                    anomalies=list(merged_risk_map.values()),
                     entity_subtype=subtype,
+                    reference_time=score_end_dt,
+                    excluded_false_positive_count=fp_excluded_count,
                 )
 
                 correlated = corr_engine.correlate_entity(

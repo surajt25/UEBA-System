@@ -4,6 +4,7 @@ Centralized configuration for UEBA-VELOX.
 Loads environment variables and provides application-wide settings.
 """
 
+import math
 import os
 from pathlib import Path
 from dataclasses import dataclass
@@ -59,6 +60,29 @@ def get_int_env(name: str, default: int) -> int:
         )
 
 
+def get_float_env(name: str, default: float) -> float:
+    """Read and convert an environment variable to finite float."""
+
+    value = os.getenv(name)
+
+    if value is None:
+        return default
+
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise ValueError(
+            f"{name} must contain a valid floating-point number."
+        )
+
+    if not math.isfinite(parsed):
+        raise ValueError(
+            f"{name} must contain a finite floating-point number."
+        )
+
+    return parsed
+
+
 # 3. ELASTICSEARCH CONFIGURATION
 
 @dataclass(frozen=True)
@@ -111,6 +135,15 @@ class AnalysisConfig:
     # initial application configuration.
     max_lookback_days: int = get_int_env(
         "MAX_ANALYSIS_LOOKBACK_DAYS", 90
+    )
+
+    # Persistent entity risk lookback horizon (days) and exponential decay half-life (days).
+    risk_lookback_days: int = get_int_env(
+        "RISK_LOOKBACK_DAYS", 30
+    )
+
+    risk_half_life_days: float = get_float_env(
+        "RISK_HALF_LIFE_DAYS", 7.0
     )
 
 
@@ -322,6 +355,16 @@ def validate_app_config() -> None:
         raise ValueError(
             "Maximum analysis period cannot be smaller "
             "than the default analysis period."
+        )
+
+    if analysis.risk_lookback_days <= 0:
+        raise ValueError(
+            "Risk lookback days must be positive."
+        )
+
+    if not math.isfinite(analysis.risk_half_life_days) or analysis.risk_half_life_days <= 0.0:
+        raise ValueError(
+            "Risk half-life days must be finite and positive."
         )
 
     if extraction.default_page_size <= 0:

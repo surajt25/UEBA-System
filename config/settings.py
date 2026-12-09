@@ -4,10 +4,14 @@ Centralized configuration for UEBA-VELOX.
 Loads environment variables and provides application-wide settings.
 """
 
+import base64
+import hashlib
 import math
 import os
+import re
 from pathlib import Path
 from dataclasses import dataclass
+from typing import Optional
 
 from dotenv import load_dotenv
 
@@ -196,6 +200,240 @@ class FeatureStoreConfig:
     )
 
 
+# 7B. IDENTITY VAULT CONFIGURATION AND KEY VALIDATORS
+
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_HEX_32B_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_STD_B64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_URL_B64_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+_PLACEHOLDER_MARKERS = (
+    "your_",
+    "replace_",
+    "change_me",
+    "changeme",
+    "placeholder",
+    "example",
+    "dummy",
+    "sample",
+    "todo",
+)
+
+
+def validate_key_id(
+    key_id: str,
+    *,
+    field_name: str = "IDENTITY_VAULT_ACTIVE_KEY_ID",
+) -> str:
+    """Validate an explicit non-secret Identity Vault key identifier."""
+    if not isinstance(key_id, str):
+        raise ValueError(f"{field_name} must be a string.")
+    cleaned = key_id.strip()
+    if not cleaned or not _KEY_ID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"{field_name} must be 1-64 characters matching [A-Za-z0-9._-] "
+            "and start with an alphanumeric character."
+        )
+    return cleaned
+
+
+def _looks_like_placeholder(value: str) -> bool:
+    lowered = value.strip().lower()
+    if any(lowered.startswith(prefix) or prefix in lowered for prefix in _PLACEHOLDER_MARKERS):
+        return True
+    if (lowered.startswith("<") and lowered.endswith(">")) or (
+        lowered.startswith("[") and lowered.endswith("]")
+    ):
+        return True
+    return False
+
+
+def _is_weak_aes256_key(raw_bytes: bytes) -> bool:
+    """
+    Reject obviously degenerate key patterns (all-zeros, short repeating blocks,
+    constant arithmetic progressions, or <8 distinct byte values).
+
+    Note: this is a basic structural sanity check, NOT a cryptographic entropy
+    estimator. Operators must still generate keys with a CSPRNG.
+    """
+    if len(set(raw_bytes)) < 8:
+        return True
+    for period in (1, 2, 4, 8, 16):
+        if raw_bytes == raw_bytes[:period] * (32 // period):
+            return True
+    step = (raw_bytes[1] - raw_bytes[0]) % 256
+    if all((raw_bytes[i] - raw_bytes[i - 1]) % 256 == step for i in range(1, 32)):
+        return True
+    return False
+
+
+def parse_aes256_key_material(
+    raw_key: str,
+    *,
+    field_name: str = "IDENTITY_VAULT_ENCRYPTION_KEY",
+) -> bytes:
+    """
+    Decode and strictly validate a 32-byte AES-256 key encoded as:
+      - 64-character hexadecimal
+      - Canonical standard Base64 (44 chars with '=', or unpadded 43 chars)
+      - Canonical Base64URL (44 chars with '=', or unpadded 43 chars)
+
+    Rejects mixed alphabets, malformed/excess padding, non-canonical trailing
+    padding bits, placeholders, and obvious weak patterns. Never exposes secret
+    material in exceptions or logs.
+    """
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        raise ValueError(f"{field_name} cannot be empty.")
+
+    cleaned = raw_key.strip()
+    if _looks_like_placeholder(cleaned):
+        raise ValueError(f"{field_name} contains a placeholder value.")
+
+    decoded: Optional[bytes] = None
+    if _HEX_32B_RE.fullmatch(cleaned):
+        decoded = bytes.fromhex(cleaned)
+    elif _STD_B64_RE.fullmatch(cleaned) or _URL_B64_RE.fullmatch(cleaned):
+        is_std_only = ("+" in cleaned) or ("/" in cleaned)
+        is_url_only = ("-" in cleaned) or ("_" in cleaned)
+        if is_std_only and is_url_only:
+            raise ValueError(
+                f"{field_name} mixes standard Base64 and Base64URL alphabets."
+            )
+
+        normalized = cleaned.replace("-", "+").replace("_", "/")
+        rem = len(normalized) % 4
+        if rem == 1:
+            raise ValueError(
+                f"{field_name} has invalid Base64/Base64URL length."
+            )
+        has_padding = "=" in normalized
+        if rem in (2, 3):
+            if has_padding:
+                raise ValueError(
+                    f"{field_name} has malformed Base64/Base64URL padding."
+                )
+            normalized += "=" * (4 - rem)
+
+        try:
+            decoded = base64.b64decode(normalized, validate=True)
+        except Exception as exc:
+            raise ValueError(
+                f"{field_name} is not valid Base64/Base64URL-encoded key material."
+            ) from exc
+
+        if len(decoded) != 32:
+            raise ValueError(
+                f"{field_name} must decode to exactly 32 bytes (256 bits)."
+            )
+
+        if is_url_only:
+            canonical_padded = base64.urlsafe_b64encode(decoded).decode("ascii")
+        else:
+            canonical_padded = base64.b64encode(decoded).decode("ascii")
+        expected = canonical_padded if has_padding else canonical_padded.rstrip("=")
+        if cleaned != expected:
+            raise ValueError(
+                f"{field_name} is not a canonical Base64/Base64URL encoding."
+            )
+    else:
+        raise ValueError(
+            f"{field_name} must be a Base64/Base64URL string or 64-character hex string "
+            "encoding 32 bytes."
+        )
+
+    if len(decoded) != 32:
+        raise ValueError(
+            f"{field_name} must decode to exactly 32 bytes (256 bits)."
+        )
+
+    if _is_weak_aes256_key(decoded):
+        raise ValueError(
+            f"{field_name} rejected due to weak or repeated key bytes."
+        )
+
+    return decoded
+
+
+def parse_previous_vault_keys(
+    raw_value: str,
+    *,
+    active_key_id: Optional[str] = None,
+) -> dict[str, bytes]:
+    """
+    Parse `IDENTITY_VAULT_PREVIOUS_KEYS` formatted as:
+      `<key_id_1>:<encoded_key_1>,<key_id_2>:<encoded_key_2>`
+    """
+    if not isinstance(raw_value, str):
+        raise ValueError("IDENTITY_VAULT_PREVIOUS_KEYS must be a string.")
+    if active_key_id is not None and not isinstance(active_key_id, str):
+        raise ValueError("IDENTITY_VAULT_ACTIVE_KEY_ID must be a string.")
+
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return {}
+
+    validated_active_id = (
+        validate_key_id(active_key_id, field_name="IDENTITY_VAULT_ACTIVE_KEY_ID")
+        if active_key_id is not None and active_key_id.strip()
+        else None
+    )
+
+    parsed: dict[str, bytes] = {}
+    for segment in cleaned.split(","):
+        part = segment.strip()
+        if not part:
+            raise ValueError(
+                "IDENTITY_VAULT_PREVIOUS_KEYS contains an empty entry."
+            )
+        kid_raw, sep, key_raw = part.partition(":")
+        if not sep or ":" in key_raw or not key_raw.strip():
+            raise ValueError(
+                "Malformed entry in IDENTITY_VAULT_PREVIOUS_KEYS; expected '<key_id>:<encoded_key>'."
+            )
+        kid = validate_key_id(
+            kid_raw, field_name="IDENTITY_VAULT_PREVIOUS_KEYS key_id"
+        )
+        if kid in parsed:
+            raise ValueError(
+                f"Duplicate key ID '{kid}' in IDENTITY_VAULT_PREVIOUS_KEYS."
+            )
+        if validated_active_id is not None and kid == validated_active_id:
+            raise ValueError(
+                f"Active key ID '{kid}' cannot also appear in IDENTITY_VAULT_PREVIOUS_KEYS."
+            )
+        parsed[kid] = parse_aes256_key_material(
+            key_raw,
+            field_name=f"IDENTITY_VAULT_PREVIOUS_KEYS[{kid}]",
+        )
+    return parsed
+
+
+@dataclass(frozen=True)
+class IdentityVaultConfig:
+    """Identity Vault encryption and legacy compatibility configuration."""
+
+    enabled: bool = get_bool_env(
+        "IDENTITY_VAULT_ENABLED", True
+    )
+
+    encryption_key: str = os.getenv(
+        "IDENTITY_VAULT_ENCRYPTION_KEY", ""
+    ).strip()
+
+    active_key_id: str = os.getenv(
+        "IDENTITY_VAULT_ACTIVE_KEY_ID", "vault-key-01"
+    ).strip()
+
+    # Comma-separated '<key_id>:<encoded_32B_key>' list for decryption during key rotation.
+    previous_keys: str = os.getenv(
+        "IDENTITY_VAULT_PREVIOUS_KEYS", ""
+    ).strip()
+
+    # Controls read-only legacy v1 token decryption during migration; never enables new v1 encryption.
+    allow_legacy_v1: bool = get_bool_env(
+        "IDENTITY_VAULT_ALLOW_LEGACY_V1", True
+    )
+
+
 # 8. API CONFIGURATION
 
 @dataclass(frozen=True)
@@ -242,6 +480,8 @@ class AppConfig:
     ingestion: IngestionConfig = IngestionConfig()
 
     feature_store: FeatureStoreConfig = FeatureStoreConfig()
+
+    identity_vault: IdentityVaultConfig = IdentityVaultConfig()
 
     api: ApiConfig = ApiConfig()
 
@@ -311,6 +551,102 @@ def validate_elasticsearch_config() -> None:
 
 # 11. APPLICATION SETTINGS VALIDATION
 
+def _decode_hmac_material_variants(hmac_key: str) -> set[bytes]:
+    """
+    Collect concrete byte representations of FEATURE_STORE_HMAC_KEY to enforce
+    explicit key separation against accidental reuse (raw UTF-8 bytes, decoded
+    32-byte hex/Base64 variants if applicable, and legacy v1 fixed-tag subkeys).
+    This is a targeted reuse guardrail and not a comprehensive KDF check.
+    """
+    variants: set[bytes] = set()
+    if not isinstance(hmac_key, str) or not hmac_key.strip():
+        return variants
+    cleaned = hmac_key.strip()
+    raw_utf8 = hmac_key.encode("utf-8")
+    variants.add(raw_utf8)
+    variants.add(cleaned.encode("utf-8"))
+
+    if _HEX_32B_RE.fullmatch(cleaned):
+        variants.add(bytes.fromhex(cleaned))
+    elif _STD_B64_RE.fullmatch(cleaned) or _URL_B64_RE.fullmatch(cleaned):
+        normalized = cleaned.replace("-", "+").replace("_", "/")
+        rem = len(normalized) % 4
+        if rem in (2, 3) and "=" not in normalized:
+            normalized += "=" * (4 - rem)
+        if rem != 1:
+            try:
+                decoded = base64.b64decode(normalized, validate=True)
+                if len(decoded) == 32:
+                    variants.add(decoded)
+            except Exception:
+                pass
+
+    variants.add(hashlib.sha256(b"identity-vault-enc-v1:" + raw_utf8).digest())
+    variants.add(hashlib.sha256(b"identity-vault-mac-v1:" + raw_utf8).digest())
+    return variants
+
+
+def _is_key_coupled_to_hmac(decoded_enc_key: bytes, raw_enc_str: str, hmac_key: str) -> bool:
+    """
+    Enforce explicit key separation between Identity Vault encryption keys and
+    FEATURE_STORE_HMAC_KEY. Rejects direct string reuse, raw/decoded HMAC byte
+    reuse, and legacy v1 fixed-tag subkey reuse.
+
+    Does not act as KDF protection or replace independent CSPRNG key generation.
+    """
+    if not isinstance(hmac_key, str) or not hmac_key.strip():
+        return False
+    if raw_enc_str and raw_enc_str.strip() == hmac_key.strip():
+        return True
+    return decoded_enc_key in _decode_hmac_material_variants(hmac_key)
+
+
+def validate_identity_vault_config(
+    require_encryption_key: Optional[bool] = None,
+) -> tuple[Optional[bytes], str, dict[str, bytes]]:
+    """
+    Validate Identity Vault key separation, formatting, key IDs, and production readiness.
+    Returns `(decoded_active_key_or_None, validated_active_key_id, parsed_previous_keys)`.
+    """
+    vault_cfg = settings.identity_vault
+    hmac_key = settings.feature_store.hmac_key
+    is_prod = settings.environment.strip().lower() == "production"
+    must_require_key = (
+        require_encryption_key
+        if require_encryption_key is not None
+        else (is_prod and vault_cfg.enabled)
+    )
+
+    active_kid = validate_key_id(
+        vault_cfg.active_key_id, field_name="IDENTITY_VAULT_ACTIVE_KEY_ID"
+    )
+    prev_keys = parse_previous_vault_keys(
+        vault_cfg.previous_keys, active_key_id=active_kid
+    )
+    for kid, p_bytes in prev_keys.items():
+        if _is_key_coupled_to_hmac(p_bytes, "", hmac_key):
+            raise ValueError(
+                f"IDENTITY_VAULT_PREVIOUS_KEYS[{kid}] must be distinct from FEATURE_STORE_HMAC_KEY."
+            )
+
+    decoded_active: Optional[bytes] = None
+    if vault_cfg.encryption_key:
+        decoded_active = parse_aes256_key_material(
+            vault_cfg.encryption_key,
+            field_name="IDENTITY_VAULT_ENCRYPTION_KEY",
+        )
+        if _is_key_coupled_to_hmac(decoded_active, vault_cfg.encryption_key, hmac_key):
+            raise ValueError(
+                "IDENTITY_VAULT_ENCRYPTION_KEY must be distinct from FEATURE_STORE_HMAC_KEY."
+            )
+    elif must_require_key:
+        raise ValueError(
+            "IDENTITY_VAULT_ENCRYPTION_KEY is required in production when Identity Vault is enabled."
+        )
+
+    return decoded_active, active_kid, prev_keys
+
+
 def validate_app_config() -> None:
     """Validate analysis and extraction settings."""
 
@@ -377,3 +713,5 @@ def validate_app_config() -> None:
             "Maximum page size cannot be smaller "
             "than the default page size."
         )
+
+    validate_identity_vault_config()

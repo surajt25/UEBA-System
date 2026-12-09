@@ -4,13 +4,15 @@ detection.ml_detector, and detection.anomaly_explainer.
 Runs strictly offline with temporary SQLite/JSON files.
 """
 
+from contextlib import closing
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from baselines.baseline_engine import BaselineEngine, BaselineLevel
-from detection.anomaly_explainer import AnomalyStore
+from detection.anomaly_explainer import AnomalyFinding, AnomalyStore
 from detection.ml_detector import LocalOutlierFactorDetector, MLAnomalyDetector
 from detection.rule_engine import RuleEngine
 from detection.statistical_detector import StatisticalDetector
@@ -177,6 +179,163 @@ class TestAnomalyDetection(unittest.TestCase):
         X_normal = ml.preprocessor.transform([normal_windows[0]])
         lof = LocalOutlierFactorDetector(n_neighbors=5).fit(X_train)
         self.assertGreater(lof.score_samples(X_outlier)[0], lof.score_samples(X_normal)[0])
+
+    def test_anomaly_first_detected_at_migration_insert_upsert_and_no_backfill(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy_anomalies.db"
+            legacy_fkey = AnomalyFinding.compute_finding_key(
+                "rule",
+                "repeated_failed_authentication",
+                "authentication",
+                "user",
+                "hash-legacy-u1",
+                "2026-11-05T09:00:00+00:00",
+                "2026-11-05T09:15:00+00:00",
+            )
+            with closing(sqlite3.connect(str(db_path))) as conn, conn:
+                conn.execute("""
+                    CREATE TABLE anomalies (
+                        anomaly_id TEXT PRIMARY KEY,
+                        finding_key TEXT,
+                        detector_type TEXT NOT NULL,
+                        anomaly_type TEXT NOT NULL,
+                        source_id TEXT NOT NULL,
+                        entity_type TEXT NOT NULL,
+                        entity_key_hash TEXT NOT NULL,
+                        window_start TEXT NOT NULL,
+                        window_end TEXT NOT NULL,
+                        severity TEXT NOT NULL,
+                        score REAL NOT NULL,
+                        confidence REAL NOT NULL,
+                        reason TEXT NOT NULL,
+                        feature_deviations_json TEXT NOT NULL,
+                        baseline_comparison_json TEXT NOT NULL,
+                        detected_at TEXT NOT NULL
+                    )
+                """)
+                conn.execute("""
+                    INSERT INTO anomalies (
+                        anomaly_id, finding_key, detector_type, anomaly_type, source_id,
+                        entity_type, entity_key_hash, window_start, window_end,
+                        severity, score, confidence, reason,
+                        feature_deviations_json, baseline_comparison_json, detected_at
+                    )
+                    VALUES (?, ?, 'rule', 'repeated_failed_authentication', 'authentication',
+                            'user', 'hash-legacy-u1', '2026-11-05T09:00:00+00:00',
+                            '2026-11-05T09:15:00+00:00', 'high', 0.8, 0.9, 'Legacy hit',
+                            '{}', '{}', '2026-11-05T09:20:00+00:00')
+                """, ("legacy-id-1", legacy_fkey))
+
+            store = AnomalyStore(db_path)
+
+            # 1) Migrated historical row must remain NULL (NEVER backfilled from detected_at)
+            legacy_loaded = store.get_anomaly("legacy-id-1")
+            self.assertIsNotNone(legacy_loaded)
+            self.assertEqual(legacy_loaded["detected_at"], "2026-11-05T09:20:00+00:00")
+            self.assertIsNone(legacy_loaded["first_detected_at"])
+
+            # 2) Upserting legacy finding updates detected_at but keeps first_detected_at NULL
+            legacy_reupserted = AnomalyFinding.create(
+                detector_type="rule",
+                anomaly_type="repeated_failed_authentication",
+                source_id="authentication",
+                entity_type="user",
+                entity_key_hash="hash-legacy-u1",
+                window_start="2026-11-05T09:00:00+00:00",
+                window_end="2026-11-05T09:15:00+00:00",
+                score=0.85,
+                confidence=0.92,
+                reason="Re-scored operationally",
+                detected_at="2026-11-20T00:00:00+00:00",
+            )
+            store.save_findings([legacy_reupserted])
+            legacy_after = store.get_anomaly("legacy-id-1")
+            self.assertEqual(legacy_after["detected_at"], "2026-11-20T00:00:00+00:00")
+            self.assertIsNone(legacy_after["first_detected_at"])
+
+            # 3) Finding construction without persistence leaves first_detected_at as None
+            fresh_first = AnomalyFinding.create(
+                detector_type="statistical",
+                anomaly_type="statistical_behavioral_deviation",
+                source_id="authentication",
+                entity_type="user",
+                entity_key_hash="hash-new-u2",
+                window_start="2026-11-10T01:00:00+00:00",
+                window_end="2026-11-10T01:15:00+00:00",
+                score=0.72,
+                confidence=0.85,
+                reason="Initial discovery",
+                detected_at="2026-11-10T01:16:00+00:00",
+            )
+            self.assertIsNone(fresh_first.first_detected_at)
+
+            # 4) Failed SQLite transaction must not persist a partial row or set availability
+            bad_finding = AnomalyFinding(
+                anomaly_id="bad-finding-id",
+                detector_type="rule",
+                anomaly_type="bad",
+                source_id="authentication",
+                entity_type="user",
+                entity_key_hash="hash-new-u2",
+                window_start=None,  # type: ignore[arg-type]  # triggers NOT NULL constraint failure
+                window_end="2026-11-10T02:15:00+00:00",
+                severity="low",
+                score=0.2,
+                confidence=0.5,
+                reason="Invalid null window_start",
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.save_findings([fresh_first, bad_finding])
+            self.assertIsNone(fresh_first.first_detected_at)
+            self.assertIsNone(store.get_anomaly(fresh_first.anomaly_id))
+
+            # 5) Successful initial insert assigns persistence timestamp inside transaction
+            store.save_findings([fresh_first])
+            inserted = store.get_anomaly(fresh_first.anomaly_id)
+            self.assertEqual(inserted["detected_at"], "2026-11-10T01:16:00+00:00")
+            self.assertIsNotNone(inserted["first_detected_at"])
+            self.assertNotEqual(inserted["first_detected_at"], "2026-11-10T01:16:00+00:00")
+            initial_avail = inserted["first_detected_at"]
+
+            # 6) Subsequent upsert updates detected_at but preserves immutable first_detected_at
+            fresh_rescore = AnomalyFinding.create(
+                detector_type="statistical",
+                anomaly_type="statistical_behavioral_deviation",
+                source_id="authentication",
+                entity_type="user",
+                entity_key_hash="hash-new-u2",
+                window_start="2026-11-10T01:00:00+00:00",
+                window_end="2026-11-10T01:15:00+00:00",
+                score=0.91,
+                confidence=0.95,
+                reason="Later rescore",
+                detected_at="2026-11-18T12:00:00+00:00",
+                first_detected_at="2026-11-18T12:00:00+00:00",
+            )
+            store.save_findings([fresh_rescore])
+            after_rescore = store.get_anomaly(fresh_first.anomaly_id)
+            self.assertEqual(after_rescore["detected_at"], "2026-11-18T12:00:00+00:00")
+            self.assertEqual(after_rescore["score"], 0.91)
+            self.assertEqual(after_rescore["first_detected_at"], initial_avail)
+
+            # 7) Explicit first_detected_at override preserved on brand-new insert (e.g. backfill/test)
+            explicit_finding = AnomalyFinding.create(
+                detector_type="rule",
+                anomaly_type="explicit_override",
+                source_id="authentication",
+                entity_type="user",
+                entity_key_hash="hash-new-u3",
+                window_start="2026-11-12T00:00:00+00:00",
+                window_end="2026-11-12T00:15:00+00:00",
+                score=0.88,
+                confidence=0.90,
+                reason="Explicit availability test",
+                detected_at="2026-11-12T00:20:00+00:00",
+                first_detected_at="2026-11-12T00:18:00+00:00",
+            )
+            store.save_findings([explicit_finding])
+            loaded_explicit = store.get_anomaly(explicit_finding.anomaly_id)
+            self.assertEqual(loaded_explicit["first_detected_at"], "2026-11-12T00:18:00+00:00")
 
 
 if __name__ == "__main__":

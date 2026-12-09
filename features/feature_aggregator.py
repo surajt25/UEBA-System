@@ -38,6 +38,9 @@ from storage.feature_store import BehavioralBatchResult, FeatureStore
 from storage.schema import DEFAULT_WINDOW_CONFIGS_MINUTES
 
 
+FEATURE_SET_VERSION = "v1"
+
+
 class AuthenticationNormalizedExtractor(BaseBehavioralExtractor):
     """NormalizedEvent extractor for Windows/ECS authentication telemetry."""
 

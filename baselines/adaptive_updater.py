@@ -19,8 +19,15 @@ class BaselineExclusionPolicy:
     max_allowed_risk_score: float = 50.0
     blocked_statuses: tuple[str, ...] = ("new", "open", "investigating", "confirmed_malicious")
 
+    def config_key(self) -> tuple[Any, ...]:
+        """Return deterministic configuration key for cache invalidation."""
+        return (float(self.max_allowed_risk_score), tuple(self.blocked_statuses))
+
     def is_eligible(self, window: dict[str, Any]) -> bool:
         """Return True only if the feature window satisfies trust criteria for baseline learning."""
+
+        if window.get("is_confirmed_malicious") is True:
+            return False
 
         if window.get("approved_for_baseline") is True:
             return True
@@ -52,35 +59,84 @@ class DriftReport:
     drift_detected: bool
 
 
+def parse_utc_datetime(raw: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 string or datetime into a timezone-aware UTC datetime."""
+
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def filter_eligible_windows(
     windows: Iterable[dict[str, Any]],
     policy: Optional[BaselineExclusionPolicy] = None,
     rolling_days: Optional[int] = 30,
     reference_time: Optional[datetime] = None,
+    allow_missing_window_end: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """
-    Filter windows by trust/anti-poisoning policy and optional rolling observation window.
+    Filter windows by trust/anti-poisoning policy and strict UTC half-open bounds.
+
+    Eligibility requires:
+      - `window_start >= reference_time - rolling_days` (when `rolling_days` is set)
+      - `window_end <= reference_time` (no overlapping or future telemetry)
+      - Production records missing/malformed `window_end` raise ValueError unless
+        explicitly opted into synthetic fixture mode (`allow_missing_window_end=True`).
+
     Returns `(eligible_windows, excluded_count)`.
     """
 
     active_policy = policy if policy is not None else BaselineExclusionPolicy()
-    cutoff_iso: Optional[str] = None
+    ref_dt: Optional[datetime] = (
+        parse_utc_datetime(reference_time)
+        if reference_time is not None
+        else None
+    )
+    if reference_time is not None and ref_dt is None:
+        raise ValueError("Invalid reference_time.")
+
+    cutoff_lower: Optional[datetime] = None
     if rolling_days is not None:
         if rolling_days <= 0:
             raise ValueError("rolling_days must be positive.")
-        now = (
-            reference_time.astimezone(timezone.utc)
-            if reference_time is not None
-            else datetime.now(timezone.utc)
-        )
-        cutoff_iso = (now - timedelta(days=rolling_days)).isoformat()
+        if ref_dt is None:
+            ref_dt = datetime.now(timezone.utc)
+        cutoff_lower = ref_dt - timedelta(days=rolling_days)
 
     eligible: list[dict[str, Any]] = []
     excluded = 0
 
     for win in windows:
-        win_start = str(win.get("window_start", ""))
-        if cutoff_iso is not None and win_start and win_start < cutoff_iso:
+        ws_dt = parse_utc_datetime(win.get("window_start"))
+        if ws_dt is None:
+            raise ValueError("Feature window is missing a valid UTC window_start.")
+
+        we_dt = parse_utc_datetime(win.get("window_end"))
+        if we_dt is None:
+            if not allow_missing_window_end:
+                raise ValueError(
+                    "Production feature window is missing or has malformed window_end."
+                )
+            if ref_dt is not None and ws_dt >= ref_dt:
+                continue
+        else:
+            if we_dt <= ws_dt:
+                raise ValueError("Feature window window_end must be strictly greater than window_start.")
+            if ref_dt is not None and we_dt > ref_dt:
+                continue
+
+        if cutoff_lower is not None and ws_dt < cutoff_lower:
             continue
 
         if not active_policy.is_eligible(win):

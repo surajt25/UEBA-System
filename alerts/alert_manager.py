@@ -175,123 +175,181 @@ class AlertManager:
             "critical": 4,
         }
 
+        short_circuit_id: Optional[str] = None
         with self._db_session() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("""
-                SELECT *
+
+            # Identify anomaly IDs already dismissed as false_positive for this dedup_key
+            # so previously dismissed FP evidence cannot silently reopen/re-enter alerts.
+            fp_rows = conn.execute("""
+                SELECT alert_id, related_anomaly_ids_json
                 FROM alerts
                 WHERE dedup_key = ?
-                  AND status IN ('new', 'open', 'investigating')
-                ORDER BY created_at DESC
-                LIMIT 1
-            """, (key,)).fetchone()
+                  AND status = 'false_positive'
+                ORDER BY updated_at DESC, created_at DESC
+            """, (key,)).fetchall()
+            fp_seen_anoms: set[str] = set()
+            for r in fp_rows:
+                try:
+                    fp_seen_anoms.update(
+                        str(aid) for aid in json.loads(r["related_anomaly_ids_json"] or "[]") if aid
+                    )
+                except Exception:
+                    pass
 
-            if existing is None:
-                alert_id = str(uuid.uuid4())
-                conn.execute("""
-                    INSERT INTO alerts (
-                        alert_id, dedup_key, title, alert_type, entity_type,
-                        entity_key_hash, status, severity, risk_score, confidence,
-                        occurrence_count, first_seen_at, last_seen_at,
-                        reasons_json, related_anomaly_ids_json, related_event_refs_json,
-                        recommended_steps_json, created_at, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    alert_id,
-                    key,
-                    title.strip(),
-                    alert_type.strip(),
-                    entity_type.strip().lower(),
-                    entity_key_hash,
-                    clean_sev,
-                    bounded_risk,
-                    bounded_conf,
-                    first_seen_at,
-                    last_seen_at,
-                    json.dumps(reasons),
-                    json.dumps(anom_ids),
-                    json.dumps(ev_refs),
-                    json.dumps(steps),
-                    now_iso,
-                    now_iso,
-                ))
-                conn.execute("""
-                    INSERT INTO alert_audit_log (
-                        audit_id, alert_id, action, actor, old_value, new_value, note, created_at
-                    )
-                    VALUES (?, ?, 'created', ?, NULL, 'new', ?, ?)
-                """, (str(uuid.uuid4()), alert_id, actor, f"severity={clean_sev}", now_iso))
-                created = True
+            effective_anoms = (
+                [aid for aid in anom_ids if aid not in fp_seen_anoms]
+                if anom_ids and fp_seen_anoms
+                else list(anom_ids)
+            )
+            if anom_ids and not effective_anoms and fp_rows:
+                short_circuit_id = str(fp_rows[0]["alert_id"])
             else:
-                alert_id = existing["alert_id"]
-                existing_anoms = json.loads(existing["related_anomaly_ids_json"])
-                has_new_anomalies = (not anom_ids) or any(aid not in existing_anoms for aid in anom_ids)
-                merged_reasons = self._merge_unique(json.loads(existing["reasons_json"]), reasons)
-                merged_anoms = self._merge_unique(existing_anoms, anom_ids)
-                existing_refs = json.loads(existing["related_event_refs_json"])
-                for ref in ev_refs:
-                    if ref not in existing_refs:
-                        existing_refs.append(ref)
-                merged_steps = self._merge_unique(
-                    json.loads(existing["recommended_steps_json"]), steps
-                )
+                existing = conn.execute("""
+                    SELECT *
+                    FROM alerts
+                    WHERE dedup_key = ?
+                      AND status IN ('new', 'open', 'investigating')
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """, (key,)).fetchone()
 
-                new_sev = (
-                    clean_sev
-                    if severity_rank[clean_sev] > severity_rank[existing["severity"]]
-                    else existing["severity"]
-                )
-                new_risk = max(float(existing["risk_score"]), bounded_risk)
-                new_conf = max(float(existing["confidence"]), bounded_conf)
-                new_first = min(existing["first_seen_at"], first_seen_at)
-                new_last = max(existing["last_seen_at"], last_seen_at)
-                next_occurrence = int(existing["occurrence_count"]) + (1 if has_new_anomalies else 0)
+                if existing is None:
+                    # Guard closed/resolved/false_positive terminal alerts: never reopen or duplicate
+                    # when incoming related_anomaly_ids contain only previously triaged evidence.
+                    if effective_anoms:
+                        term_rows = conn.execute("""
+                            SELECT alert_id, related_anomaly_ids_json
+                            FROM alerts
+                            WHERE dedup_key = ?
+                              AND status IN ('resolved', 'false_positive', 'closed')
+                            ORDER BY updated_at DESC, created_at DESC
+                        """, (key,)).fetchall()
+                        if term_rows:
+                            seen_terminal_anoms: set[str] = set()
+                            for tr in term_rows:
+                                try:
+                                    seen_terminal_anoms.update(
+                                        str(aid) for aid in json.loads(tr["related_anomaly_ids_json"] or "[]") if aid
+                                    )
+                                except Exception:
+                                    pass
+                            if all(aid in seen_terminal_anoms for aid in effective_anoms):
+                                short_circuit_id = str(term_rows[0]["alert_id"])
 
-                conn.execute("""
-                    UPDATE alerts
-                    SET severity = ?,
-                        risk_score = ?,
-                        confidence = ?,
-                        occurrence_count = ?,
-                        first_seen_at = ?,
-                        last_seen_at = ?,
-                        reasons_json = ?,
-                        related_anomaly_ids_json = ?,
-                        related_event_refs_json = ?,
-                        recommended_steps_json = ?,
-                        updated_at = ?
-                    WHERE alert_id = ?
-                """, (
-                    new_sev,
-                    new_risk,
-                    new_conf,
-                    next_occurrence,
-                    new_first,
-                    new_last,
-                    json.dumps(merged_reasons),
-                    json.dumps(merged_anoms),
-                    json.dumps(existing_refs),
-                    json.dumps(merged_steps),
-                    now_iso,
-                    alert_id,
-                ))
-                if has_new_anomalies:
+                    if short_circuit_id is None:
+                        alert_id = str(uuid.uuid4())
+                        conn.execute("""
+                            INSERT INTO alerts (
+                                alert_id, dedup_key, title, alert_type, entity_type,
+                                entity_key_hash, status, severity, risk_score, confidence,
+                                occurrence_count, first_seen_at, last_seen_at,
+                                reasons_json, related_anomaly_ids_json, related_event_refs_json,
+                                recommended_steps_json, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            alert_id,
+                            key,
+                            title.strip(),
+                            alert_type.strip(),
+                            entity_type.strip().lower(),
+                            entity_key_hash,
+                            clean_sev,
+                            bounded_risk,
+                            bounded_conf,
+                            first_seen_at,
+                            last_seen_at,
+                            json.dumps(reasons),
+                            json.dumps(effective_anoms),
+                            json.dumps(ev_refs),
+                            json.dumps(steps),
+                            now_iso,
+                            now_iso,
+                        ))
+                        conn.execute("""
+                            INSERT INTO alert_audit_log (
+                                audit_id, alert_id, action, actor, old_value, new_value, note, created_at
+                            )
+                            VALUES (?, ?, 'created', ?, NULL, 'new', ?, ?)
+                        """, (str(uuid.uuid4()), alert_id, actor, f"severity={clean_sev}", now_iso))
+                        created = True
+                else:
+                    alert_id = existing["alert_id"]
+                    existing_anoms = json.loads(existing["related_anomaly_ids_json"])
+                    has_new_anomalies = (not effective_anoms) or any(
+                        aid not in existing_anoms for aid in effective_anoms
+                    )
+                    merged_reasons = self._merge_unique(json.loads(existing["reasons_json"]), reasons)
+                    merged_anoms = self._merge_unique(existing_anoms, effective_anoms)
+                    existing_refs = json.loads(existing["related_event_refs_json"])
+                    for ref in ev_refs:
+                        if ref not in existing_refs:
+                            existing_refs.append(ref)
+                    merged_steps = self._merge_unique(
+                        json.loads(existing["recommended_steps_json"]), steps
+                    )
+
+                    new_sev = (
+                        clean_sev
+                        if severity_rank[clean_sev] > severity_rank[existing["severity"]]
+                        else existing["severity"]
+                    )
+                    new_risk = max(float(existing["risk_score"]), bounded_risk)
+                    new_conf = max(float(existing["confidence"]), bounded_conf)
+                    new_first = min(existing["first_seen_at"], first_seen_at)
+                    new_last = max(existing["last_seen_at"], last_seen_at)
+                    next_occurrence = int(existing["occurrence_count"]) + (1 if has_new_anomalies else 0)
+
                     conn.execute("""
-                        INSERT INTO alert_audit_log (
-                            audit_id, alert_id, action, actor, old_value, new_value, note, created_at
-                        )
-                        VALUES (?, ?, 'deduplicated_update', ?, ?, ?, ?, ?)
+                        UPDATE alerts
+                        SET severity = ?,
+                            risk_score = ?,
+                            confidence = ?,
+                            occurrence_count = ?,
+                            first_seen_at = ?,
+                            last_seen_at = ?,
+                            reasons_json = ?,
+                            related_anomaly_ids_json = ?,
+                            related_event_refs_json = ?,
+                            recommended_steps_json = ?,
+                            updated_at = ?
+                        WHERE alert_id = ?
                     """, (
-                        str(uuid.uuid4()),
-                        alert_id,
-                        actor,
-                        str(existing["occurrence_count"]),
-                        str(next_occurrence),
-                        f"risk_score={new_risk}",
+                        new_sev,
+                        new_risk,
+                        new_conf,
+                        next_occurrence,
+                        new_first,
+                        new_last,
+                        json.dumps(merged_reasons),
+                        json.dumps(merged_anoms),
+                        json.dumps(existing_refs),
+                        json.dumps(merged_steps),
                         now_iso,
+                        alert_id,
                     ))
-                created = False
+                    if has_new_anomalies:
+                        conn.execute("""
+                            INSERT INTO alert_audit_log (
+                                audit_id, alert_id, action, actor, old_value, new_value, note, created_at
+                            )
+                            VALUES (?, ?, 'deduplicated_update', ?, ?, ?, ?, ?)
+                        """, (
+                            str(uuid.uuid4()),
+                            alert_id,
+                            actor,
+                            str(existing["occurrence_count"]),
+                            str(next_occurrence),
+                            f"risk_score={new_risk}",
+                            now_iso,
+                        ))
+                    created = False
+
+        if short_circuit_id is not None:
+            existing_terminal = self.get_alert(short_circuit_id)
+            assert existing_terminal is not None
+            return (existing_terminal, False)
 
         alert = self.get_alert(alert_id)
         assert alert is not None

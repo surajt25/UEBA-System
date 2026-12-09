@@ -1541,6 +1541,7 @@ class AnalysisRunner:
 
             run_stat_check = "behavioral_deviation" in enabled_checks_set or "ip_behavior" in enabled_checks_set
             run_ml_check = "behavioral_deviation" in enabled_checks_set
+            job_current_anomalies_for_cross: list[AnomalyFinding] = []
 
             # Evaluate every eligible window in [score_start, score_end) using strictly causal history
             for entity_type, entity_hash in sorted(touched_entities):
@@ -1921,6 +1922,61 @@ class AnalysisRunner:
                     )
                     if created_new:
                         alerts_created += 1
+
+                if entity_anomalies:
+                    job_current_anomalies_for_cross.extend(
+                        a for a in entity_anomalies if a.anomaly_id not in current_fp_aids
+                    )
+
+            # Cross-entity behavioral correlation over verified current-run non-FP anomalies
+            # Emits investigative alerts only (never modifies individual entity_risk_scores or escalates incidents).
+            cross_entity_findings_count = 0
+            cross_entity_alerts_created = 0
+            if job_current_anomalies_for_cross and not _check_cancel():
+                cross_findings = corr_engine.correlate_cross_entity(
+                    job_current_anomalies_for_cross,
+                    relationship_engine=rel_engine,
+                )
+                cross_entity_findings_count = len(cross_findings)
+                for cf in cross_findings:
+                    if _check_cancel():
+                        raise _JobCancelled("Cancelled by analyst.")
+                    canonical_involved = sorted(
+                        (
+                            str(item.get("entity_type", "")).strip().lower(),
+                            str(item.get("entity_key_hash", "")).strip(),
+                        )
+                        for item in (cf.involved_entities or ())
+                    )
+                    inv_key = "|".join(f"{et}:{eh}" for et, eh in canonical_involved)
+                    cross_dedup_key = (
+                        f"cross:{cf.scenario}:{inv_key}"
+                        if inv_key
+                        else f"cross:{cf.scenario}:{cf.entity_type}:{cf.entity_key_hash}"
+                    )
+                    _, created_new = alert_mgr.create_or_update_alert(
+                        title=cf.title,
+                        alert_type=cf.scenario,
+                        entity_type=cf.entity_type,
+                        entity_key_hash=cf.entity_key_hash,
+                        severity=cf.severity,
+                        risk_score=cf.risk_score,
+                        confidence=cf.confidence,
+                        first_seen_at=cf.time_range_start,
+                        last_seen_at=cf.time_range_end,
+                        reasons=list(cf.detection_reasons),
+                        related_anomaly_ids=list(cf.related_anomaly_ids),
+                        recommended_steps=list(cf.recommended_investigation_steps),
+                        dedup_key=cross_dedup_key,
+                    )
+                    if created_new:
+                        alerts_created += 1
+                        cross_entity_alerts_created += 1
+
+            metadata["cross_entity"] = {
+                "findings_count": cross_entity_findings_count,
+                "alerts_created": cross_entity_alerts_created,
+            }
 
             # Persist final peer/org baselines from causally eligible non-poisoned history up to score_end
             for (sid, entity_type, subtype), (_starts_ts, pool) in peer_sorted.items():

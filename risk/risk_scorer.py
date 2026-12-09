@@ -634,3 +634,24 @@ class RiskScorer:
             item["score_breakdown"] = json.loads(item.pop("score_breakdown_json"))
             results.append(item)
         return results
+
+    def list_non_zero_risk_entities(self) -> list[tuple[str, str]]:
+        """
+        Return deterministically sorted `(entity_type, entity_key_hash)` pairs from
+        `entity_risk_scores` whose persisted risk score exceeds `0.0`.
+        """
+        if self.db_path is None or not self.db_path.exists():
+            return []
+        with self._db_session() as conn:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entity_risk_scores'"
+            ).fetchone()
+            if has_tbl is None:
+                return []
+            rows = conn.execute("""
+                SELECT entity_type, entity_key_hash
+                FROM entity_risk_scores
+                WHERE risk_score > 0.0
+                ORDER BY entity_type ASC, entity_key_hash ASC
+            """).fetchall()
+        return [(str(row["entity_type"]), str(row["entity_key_hash"])) for row in rows]

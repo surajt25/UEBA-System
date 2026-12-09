@@ -917,6 +917,7 @@ class AnalysisRunner:
 
             any_partial_source = False
             source_errors: dict[str, str] = {}
+            source_pipelines: dict[str, tuple[str, str]] = {}
 
             for sid in selected_sources:
                 if _check_cancel():
@@ -991,6 +992,7 @@ class AnalysisRunner:
 
                 feature_version = "agg:v1" if use_agg else "events:v2"
                 detector_cov_key = "aggregation" if use_agg else "events"
+                source_pipelines[sid] = (feature_version, detector_cov_key)
                 src_summary["mode_used"] = "es_aggregation" if use_agg else "events_pit"
 
                 if scope.slice_hours is not None:
@@ -2023,6 +2025,133 @@ class AnalysisRunner:
                         exclusion_policy=exclusion_policy,
                         reference_time=score_end_dt,
                     )
+
+            # Completeness-gated stale-entity risk recalculation for untouched non-zero entities.
+            enabled_sources_all = tuple(sorted(get_enabled_sources().keys()))
+            horizon_days = int(risk_scorer.config.risk_lookback_days)
+            horizon_start_dt = score_end_dt - timedelta(days=horizon_days)
+            acceptable_summary_statuses = {"completed", "empty_verified", "reused_coverage"}
+
+            sweep_skip_reason: Optional[str] = None
+            cov_summary_by_source: dict[str, Any] = {}
+
+            if _check_cancel():
+                raise _JobCancelled("Cancelled by analyst.")
+            if scope.rescore_only:
+                sweep_skip_reason = "rescore_only_prohibited"
+            elif source_errors or any_partial_source:
+                sweep_skip_reason = "source_errors_or_partial_sources"
+            elif (
+                metadata["progress"]["incomplete_slices"] > 0
+                or metadata["progress"]["partial_slices"] > 0
+            ):
+                sweep_skip_reason = "incomplete_or_partial_slices"
+            elif set(selected_sources) != set(enabled_sources_all):
+                sweep_skip_reason = "source_filtered_job"
+            elif "behavioral_deviation" not in enabled_checks_set:
+                sweep_skip_reason = "behavioral_deviation_inactive"
+            else:
+                for sid in enabled_sources_all:
+                    ss = metadata["source_summaries"].get(sid, {})
+                    if (
+                        ss.get("status") not in acceptable_summary_statuses
+                        or ss.get("incomplete_slices", 0) > 0
+                        or ss.get("partial_slices", 0) > 0
+                    ):
+                        sweep_skip_reason = f"source_summary_incomplete:{sid}"
+                        cov_summary_by_source[sid] = {
+                            "complete": False,
+                            "reason": f"summary_status:{ss.get('status')}",
+                        }
+                        break
+                    cov_res = cm.verify_horizon_coverage(
+                        source_id=sid,
+                        range_start=horizon_start_dt,
+                        range_end=score_end_dt,
+                        expected_pipeline=source_pipelines.get(sid),
+                    )
+                    cov_summary_by_source[sid] = {
+                        "complete": bool(cov_res["complete"]),
+                        "reason": cov_res["reason"],
+                        "verified_pipeline": cov_res["verified_pipeline"],
+                        "unresolved_count": cov_res["unresolved_count"],
+                    }
+                    if not cov_res["complete"]:
+                        sweep_skip_reason = f"incomplete_horizon_coverage:{sid}:{cov_res['reason']}"
+                        break
+
+            if sweep_skip_reason is not None:
+                metadata["stale_entity_sweep"] = {
+                    "executed": False,
+                    "reason": sweep_skip_reason,
+                    "swept_entities": 0,
+                    "risk_horizon_days": horizon_days,
+                    "coverage_summary": cov_summary_by_source,
+                }
+            else:
+                non_zero_entities = risk_scorer.list_non_zero_risk_entities()
+                stale_targets = [
+                    (et, eh)
+                    for et, eh in non_zero_entities
+                    if (et, eh) not in touched_entities
+                ]
+                if stale_targets:
+                    with self._db_session() as conn:
+                        for row in conn.execute(
+                            "SELECT entity_key_hash, entity_type FROM entity_registry"
+                        ).fetchall():
+                            entity_subtypes.setdefault(
+                                str(row["entity_key_hash"]), str(row["entity_type"])
+                            )
+
+                swept_count = 0
+                sweep_avail_warnings = 0
+                sweep_score_warnings = 0
+                sweep_fp_excluded = 0
+                for stale_et, stale_eh in stale_targets:
+                    if _check_cancel():
+                        raise _JobCancelled("Cancelled by analyst.")
+                    stale_subtype = entity_subtypes.get(stale_eh, stale_et)
+                    hist_anoms, hist_stats = risk_scorer.load_eligible_historical_anomalies(
+                        entity_key_hash=stale_eh,
+                        entity_type=stale_et,
+                        reference_time=score_end_dt,
+                        replay_mode=scope.baseline_replay_mode,
+                    )
+                    avail_w = int(hist_stats.get("unknown_anomaly_availability", 0))
+                    score_w = int(hist_stats.get("unknown_anomaly_score_version", 0))
+                    fp_ex = int(hist_stats.get("excluded_false_positives", 0))
+                    sweep_avail_warnings += avail_w
+                    sweep_score_warnings += score_w
+                    sweep_fp_excluded += fp_ex
+                    if risk_meta is not None:
+                        risk_meta["warnings"]["unknown_anomaly_availability"] += avail_w
+                        risk_meta["warnings"]["unknown_anomaly_score_version"] += score_w
+
+                    risk_scorer.score_entity(
+                        entity_type=stale_et,
+                        entity_key_hash=stale_eh,
+                        anomalies=hist_anoms,
+                        entity_subtype=stale_subtype,
+                        reference_time=score_end_dt,
+                        excluded_false_positive_count=fp_ex,
+                    )
+                    swept_count += 1
+
+                metadata["stale_entity_sweep"] = {
+                    "executed": True,
+                    "reason": "eligible",
+                    "swept_entities": swept_count,
+                    "risk_horizon_days": horizon_days,
+                    "horizon_start": horizon_start_dt.isoformat(),
+                    "horizon_end": score_end_dt.isoformat(),
+                    "coverage_summary": cov_summary_by_source,
+                    "warnings": {
+                        "unknown_anomaly_availability": sweep_avail_warnings,
+                        "unknown_anomaly_score_version": sweep_score_warnings,
+                        "excluded_false_positives": sweep_fp_excluded,
+                    },
+                }
 
             # Optional configurable retention sweep wired cleanly
             if scope.enforce_retention:

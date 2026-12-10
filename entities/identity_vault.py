@@ -158,6 +158,84 @@ def _build_v3_aad(
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def parse_aead_envelope_parts(token: str, *, expected_version: str) -> tuple[str, bytes, bytes]:
+    """
+    Parse and strictly validate a `v2:` or `v3:` AEAD envelope without requiring live keys.
+    Returns `(canonical_key_id, nonce, ciphertext_and_tag)`.
+    """
+    if not isinstance(token, str) or not token:
+        raise IdentityVaultDecryptionError(
+            "Ciphertext token must be a non-empty string.", category="malformed_envelope"
+        )
+    parts = token.split(":", 2)
+    if len(parts) != 3 or parts[0] != expected_version:
+        raise IdentityVaultDecryptionError(
+            f"Malformed {expected_version} ciphertext envelope.", category="malformed_envelope"
+        )
+    _, raw_key_id, payload_b64 = parts
+
+    try:
+        key_id = validate_key_id(raw_key_id, field_name="envelope key_id")
+    except ValueError as exc:
+        raise IdentityVaultDecryptionError(
+            f"Invalid key ID in {expected_version} ciphertext envelope.", category="malformed_envelope"
+        ) from exc
+
+    if raw_key_id != key_id:
+        raise IdentityVaultDecryptionError(
+            f"Non-canonical key ID in {expected_version} ciphertext envelope.", category="malformed_envelope"
+        )
+
+    if not payload_b64 or not _UNPADDED_B64URL_RE.fullmatch(payload_b64):
+        raise IdentityVaultDecryptionError(
+            f"Malformed Base64URL payload in {expected_version} ciphertext.", category="malformed_envelope"
+        )
+    if len(payload_b64) % 4 == 1:
+        raise IdentityVaultDecryptionError(
+            f"Invalid Base64URL length in {expected_version} ciphertext.", category="malformed_envelope"
+        )
+
+    padded = payload_b64 + "=" * ((-len(payload_b64)) % 4)
+    try:
+        blob = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except Exception as exc:
+        raise IdentityVaultDecryptionError(
+            f"Invalid Base64URL payload in {expected_version} ciphertext.", category="malformed_envelope"
+        ) from exc
+
+    canonical_b64 = base64.urlsafe_b64encode(blob).decode("ascii").rstrip("=")
+    if payload_b64 != canonical_b64:
+        raise IdentityVaultDecryptionError(
+            f"Non-canonical Base64URL payload in {expected_version} ciphertext.", category="malformed_envelope"
+        )
+
+    if len(blob) < _AEAD_MIN_PAYLOAD_BYTES:
+        raise IdentityVaultDecryptionError(
+            f"Truncated {expected_version} ciphertext payload.", category="malformed_envelope"
+        )
+
+    nonce = blob[:_AEAD_NONCE_BYTES]
+    ct_and_tag = blob[_AEAD_NONCE_BYTES:]
+    return key_id, nonce, ct_and_tag
+
+
+def validate_v1_envelope_structure(token: str) -> None:
+    """Structurally validate a legacy `v1:` token without decrypting or needing keys."""
+    if not isinstance(token, str) or not token.startswith("v1:"):
+        raise IdentityVaultDecryptionError("Invalid v1 ciphertext prefix.", category="malformed_envelope")
+    payload = token[3:]
+    if not payload or not re.fullmatch(r"^[A-Za-z0-9_-]+={0,2}$", payload):
+        raise IdentityVaultDecryptionError("Malformed legacy v1 Base64URL encoding.", category="malformed_envelope")
+    try:
+        blob = base64.urlsafe_b64decode(payload.encode("ascii"))
+    except Exception as exc:
+        raise IdentityVaultDecryptionError(
+            "Invalid legacy v1 Base64URL encoding.", category="malformed_envelope"
+        ) from exc
+    if len(blob) < 48:
+        raise IdentityVaultDecryptionError("Truncated legacy v1 ciphertext.", category="malformed_envelope")
+
+
 class IdentityVault:
     """Isolated encrypted lookup vault mapping entity hashes to display labels."""
 
@@ -171,6 +249,7 @@ class IdentityVault:
         previous_keys: Optional[str] = None,
         allow_legacy_v1: Optional[bool] = None,
         enabled: Optional[bool] = None,
+        preload_known_hashes: bool = True,
     ):
         if not isinstance(hmac_key, str) or len(hmac_key.encode("utf-8")) < 32:
             raise ValueError("HMAC key must contain at least 32 bytes.")
@@ -271,6 +350,7 @@ class IdentityVault:
             self._legacy_v1_mac_key = None
 
         self.db_path = Path(db_path).expanduser() if db_path is not None else None
+        self._preload_known_hashes = bool(preload_known_hashes)
         self._known_hashes: set[str] = set()
         self._memory_records: dict[str, dict[str, Any]] = {}
 
@@ -315,10 +395,11 @@ class IdentityVault:
                 CREATE INDEX IF NOT EXISTS idx_identity_vault_coarse
                 ON entity_identity_vault (coarse_type)
             """)
-            rows = conn.execute(
-                "SELECT entity_key_hash FROM entity_identity_vault"
-            ).fetchall()
-            self._known_hashes.update(str(r["entity_key_hash"]) for r in rows)
+            if self._preload_known_hashes:
+                rows = conn.execute(
+                    "SELECT entity_key_hash FROM entity_identity_vault"
+                ).fetchall()
+                self._known_hashes.update(str(r["entity_key_hash"]) for r in rows)
 
     def _v1_keystream(self, nonce: bytes, length: int) -> bytes:
         assert self._legacy_v1_enc_key is not None
@@ -372,52 +453,9 @@ class IdentityVault:
 
     def _parse_aead_envelope(self, token: str, *, expected_version: str) -> tuple[str, AESGCM, bytes, bytes]:
         """Parse and strictly validate a `v2:` or `v3:` envelope before AES-GCM decryption."""
-        parts = token.split(":", 2)
-        if len(parts) != 3 or parts[0] != expected_version:
-            raise IdentityVaultDecryptionError(
-                f"Malformed {expected_version} ciphertext envelope.", category="malformed_envelope"
-            )
-        _, raw_key_id, payload_b64 = parts
-
-        try:
-            key_id = validate_key_id(raw_key_id, field_name="envelope key_id")
-        except ValueError as exc:
-            raise IdentityVaultDecryptionError(
-                f"Invalid key ID in {expected_version} ciphertext envelope.", category="malformed_envelope"
-            ) from exc
-
-        if raw_key_id != key_id:
-            raise IdentityVaultDecryptionError(
-                f"Non-canonical key ID in {expected_version} ciphertext envelope.", category="malformed_envelope"
-            )
-
-        if not payload_b64 or not _UNPADDED_B64URL_RE.fullmatch(payload_b64):
-            raise IdentityVaultDecryptionError(
-                f"Malformed Base64URL payload in {expected_version} ciphertext.", category="malformed_envelope"
-            )
-        if len(payload_b64) % 4 == 1:
-            raise IdentityVaultDecryptionError(
-                f"Invalid Base64URL length in {expected_version} ciphertext.", category="malformed_envelope"
-            )
-
-        padded = payload_b64 + "=" * ((-len(payload_b64)) % 4)
-        try:
-            blob = base64.urlsafe_b64decode(padded.encode("ascii"))
-        except Exception as exc:
-            raise IdentityVaultDecryptionError(
-                f"Invalid Base64URL payload in {expected_version} ciphertext.", category="malformed_envelope"
-            ) from exc
-
-        canonical_b64 = base64.urlsafe_b64encode(blob).decode("ascii").rstrip("=")
-        if payload_b64 != canonical_b64:
-            raise IdentityVaultDecryptionError(
-                f"Non-canonical Base64URL payload in {expected_version} ciphertext.", category="malformed_envelope"
-            )
-
-        if len(blob) < _AEAD_MIN_PAYLOAD_BYTES:
-            raise IdentityVaultDecryptionError(
-                f"Truncated {expected_version} ciphertext payload.", category="malformed_envelope"
-            )
+        key_id, nonce, ct_and_tag = parse_aead_envelope_parts(
+            token, expected_version=expected_version
+        )
 
         aead = self._aead_by_id.get(key_id)
         if aead is None:
@@ -425,8 +463,6 @@ class IdentityVault:
                 f"Unknown Identity Vault key ID '{key_id}'.", category="unknown_key_id"
             )
 
-        nonce = blob[:_AEAD_NONCE_BYTES]
-        ct_and_tag = blob[_AEAD_NONCE_BYTES:]
         return key_id, aead, nonce, ct_and_tag
 
     def _decrypt_v2_token(self, token: str) -> str:

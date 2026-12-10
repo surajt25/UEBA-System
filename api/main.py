@@ -25,9 +25,9 @@ from api.routes.v1 import build_v1_router
 from api.services.analysis_runner import AnalysisRunner
 from api.services.analytics_queries import AnalyticsQueryService
 import config.settings as _settings_module
-from config.settings import settings, validate_identity_vault_config
+from config.settings import settings
 from detection.anomaly_explainer import AnomalyStore
-from entities.identity_vault import IdentityVault
+from entities.identity_vault import resolve_optional_identity_vault
 
 
 def create_app(
@@ -88,20 +88,11 @@ def create_app(
         admin_token=admin_token if admin_token is not None else settings.api.admin_token,
     )
 
-    resolved_hmac = hmac_key if hmac_key is not None else settings.feature_store.hmac_key
-    active_vault_key, _, _ = validate_identity_vault_config()
-    identity_vault = (
-        IdentityVault(
-            hmac_key=resolved_hmac,
-            db_path=db_path.with_name(f"{db_path.stem}_identity_vault.db"),
-        )
-        if (
-            _settings_module.settings.identity_vault.enabled
-            and active_vault_key is not None
-            and isinstance(resolved_hmac, str)
-            and len(resolved_hmac.encode("utf-8")) >= 32
-        )
-        else None
+    resolved_hmac = hmac_key if hmac_key is not None else _settings_module.settings.feature_store.hmac_key
+    identity_vault = resolve_optional_identity_vault(
+        hmac_key=resolved_hmac,
+        db_path=db_path.with_name(f"{db_path.stem}_identity_vault.db"),
+        warn_if_missing_key=True,
     )
 
     query_service = AnalyticsQueryService(
@@ -115,6 +106,7 @@ def create_app(
         hmac_key=hmac_key,
         es_client=es_client,
         identity_vault=identity_vault,
+        _skip_vault_missing_warning=True,
     )
     anomaly_store = AnomalyStore(db_path=db_path)
     alert_manager = AlertManager(db_path=db_path)

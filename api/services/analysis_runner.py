@@ -29,7 +29,7 @@ from baselines.adaptive_updater import (
 )
 from baselines.baseline_engine import BaselineEngine, BaselineLevel, EntityBaseline
 import config.settings as _settings_module
-from config.settings import settings, validate_identity_vault_config
+from config.settings import settings
 from detection.anomaly_explainer import AnomalyFinding, AnomalyStore, extract_feature_vector
 from detection.detector_registry import (
     ALL_CHECK_IDS,
@@ -42,7 +42,7 @@ from detection.statistical_detector import StatisticalDetector
 from entities.entity_registry import EntityRegistry
 from entities.entity_relationships import EntityRelationshipEngine
 from entities.entity_resolver import EntityResolver
-from entities.identity_vault import IdentityVault
+from entities.identity_vault import IdentityVault, resolve_optional_identity_vault
 from extraction.aggregation_engine import (
     AggregationEngine,
     inspect_source_fields,
@@ -207,6 +207,7 @@ class AnalysisRunner:
         hmac_key: Optional[str] = None,
         es_client: Optional[Any] = None,
         identity_vault: Optional[IdentityVault] = None,
+        _skip_vault_missing_warning: bool = False,
     ):
         self.analytics_db_path = Path(analytics_db_path).expanduser()
         self.checkpoint_db_path = (
@@ -215,25 +216,20 @@ class AnalysisRunner:
             else self.analytics_db_path
         )
         self.hmac_key = (
-            hmac_key if hmac_key is not None else settings.feature_store.hmac_key
+            hmac_key if hmac_key is not None else _settings_module.settings.feature_store.hmac_key
         )
         self.es_client = es_client
         if identity_vault is not None:
             self.identity_vault = identity_vault
         else:
-            active_vault_key, _, _ = validate_identity_vault_config()
-            if (
-                _settings_module.settings.identity_vault.enabled
-                and active_vault_key is not None
-                and isinstance(self.hmac_key, str)
-                and len(self.hmac_key.encode("utf-8")) >= 32
-            ):
-                vault_path = self.analytics_db_path.with_name(
-                    f"{self.analytics_db_path.stem}_identity_vault.db"
-                )
-                self.identity_vault = IdentityVault(hmac_key=self.hmac_key, db_path=vault_path)
-            else:
-                self.identity_vault = None
+            vault_path = self.analytics_db_path.with_name(
+                f"{self.analytics_db_path.stem}_identity_vault.db"
+            )
+            self.identity_vault = resolve_optional_identity_vault(
+                hmac_key=self.hmac_key,
+                db_path=vault_path,
+                warn_if_missing_key=not _skip_vault_missing_warning,
+            )
         self._lock = threading.Lock()
         self._active_sources: set[str] = set()
         self._cancel_events: dict[str, threading.Event] = {}

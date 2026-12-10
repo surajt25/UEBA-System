@@ -55,14 +55,14 @@ class TestIPAnalyticsAndVault(unittest.TestCase):
                 ip_hash = vault.hash_entity("93.184.216.42")
                 user_hash = vault.hash_entity("velox\\svc_backup")
 
-                # Raw labels must never appear plaintext in SQLite, and new tokens must use v2:
+                # Raw labels must never appear plaintext in SQLite, and new tokens must use v3:
                 with closing(sqlite3.connect(vault_db)) as conn:
                     rows = conn.execute("SELECT encrypted_label FROM entity_identity_vault").fetchall()
                     dump = str(rows)
                 self.assertNotIn("93.184.216.42", dump)
                 self.assertNotIn("svc_backup", dump)
                 for (tok,) in rows:
-                    self.assertTrue(tok.startswith("v2:ip-test-key-01:"))
+                    self.assertTrue(tok.startswith("v3:ip-test-key-01:"))
 
                 resolved = vault.resolve_labels([ip_hash, user_hash])
                 self.assertEqual(resolved[ip_hash]["label"], "93.184.216.42")
@@ -246,6 +246,240 @@ class TestIPAnalyticsAndVault(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(rjob["status"], "completed")
             mock_es.search.assert_not_called()
+
+
+class TestDisabledIdentityVaultAPI(unittest.TestCase):
+    """End-to-end HTTP API, RBAC, analysis, and error-isolation tests with IDENTITY_VAULT_ENABLED=False."""
+
+    def test_disabled_vault_startup_succeeds_without_encryption_key(self):
+        for env_name in ("development", "production"):
+            cfg = AppConfig(
+                environment=env_name,
+                feature_store=FeatureStoreConfig(hmac_key=TEST_HMAC_KEY),
+                identity_vault=IdentityVaultConfig(
+                    enabled=False,
+                    encryption_key="",
+                    allow_legacy_v1=False,
+                ),
+            )
+            with self.subTest(environment=env_name):
+                with tempfile.TemporaryDirectory() as tmpdir, patch.object(settings_module, "settings", cfg):
+                    db_path = Path(tmpdir) / "analytics.db"
+                    cp_path = Path(tmpdir) / "cp.db"
+                    app = create_app(
+                        analytics_db_path=db_path,
+                        checkpoint_db_path=cp_path,
+                        hmac_key=TEST_HMAC_KEY,
+                        viewer_token=VIEWER_TOK,
+                        analyst_token=ANALYST_TOK,
+                        admin_token=ADMIN_TOK,
+                    )
+                    self.assertIsNone(app.state.analysis_runner.identity_vault)
+                    vault_db = db_path.with_name(f"{db_path.stem}_identity_vault.db")
+                    self.assertFalse(vault_db.exists())
+                    client = TestClient(app)
+                    health = client.get("/api/v1/health")
+                    self.assertEqual(health.status_code, 200)
+                    self.assertEqual(health.json()["status"], "ok")
+
+    def test_disabled_vault_endpoints_rbac_analysis_leakage_and_db_errors(self):
+        secret_user = "alice.secret"
+        secret_host = "DC-SENSITIVE"
+        secret_ip = "93.184.216.99"
+        base = datetime(2026, 11, 20, 8, 0, tzinfo=timezone.utc)
+        hits = [
+            {
+                "_id": f"dis-ev-{i}",
+                "sort": [i, 0],
+                "_source": {
+                    "@timestamp": (base + timedelta(seconds=i * 15)).isoformat(),
+                    "event": {"code": "4625", "outcome": "failure", "category": ["authentication"]},
+                    "host": {"name": secret_host},
+                    "winlog": {
+                        "event_data": {
+                            "TargetUserName": secret_user,
+                            "TargetDomainName": "VELOX",
+                            "LogonType": "10",
+                            "SubStatus": "0xc000006a",
+                            "IpAddress": secret_ip,
+                        }
+                    },
+                },
+            }
+            for i in range(6)
+        ]
+
+        mock_es = MagicMock()
+        mock_es.open_point_in_time.return_value = {"id": "pit-disabled"}
+        mock_es.search.side_effect = [
+            {"pit_id": "pit-disabled", "hits": {"hits": hits}},
+            {"pit_id": "pit-disabled", "hits": {"hits": []}},
+        ]
+
+        cfg = AppConfig(
+            environment="production",
+            feature_store=FeatureStoreConfig(hmac_key=TEST_HMAC_KEY),
+            identity_vault=IdentityVaultConfig(
+                enabled=False,
+                encryption_key="",
+                allow_legacy_v1=False,
+            ),
+        )
+        adm_h = {"Authorization": f"Bearer {ADMIN_TOK}"}
+        ana_h = {"Authorization": f"Bearer {ANALYST_TOK}"}
+        view_h = {"Authorization": f"Bearer {VIEWER_TOK}"}
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(settings_module, "settings", cfg):
+            db_path = Path(tmpdir) / "analytics.db"
+            cp_path = Path(tmpdir) / "cp.db"
+            app = create_app(
+                analytics_db_path=db_path,
+                checkpoint_db_path=cp_path,
+                hmac_key=TEST_HMAC_KEY,
+                viewer_token=VIEWER_TOK,
+                analyst_token=ANALYST_TOK,
+                admin_token=ADMIN_TOK,
+                es_client=mock_es,
+            )
+            self.assertIsNone(app.state.analysis_runner.identity_vault)
+            client = TestClient(app)
+
+            # E. POST /api/v1/analysis/run RBAC + execution without vault
+            run_payload = {
+                "source_ids": ["authentication"],
+                "start_time": "2026-11-19T00:00:00Z",
+                "end_time": "2026-11-22T00:00:00Z",
+                "incremental": False,
+            }
+            self.assertEqual(client.post("/api/v1/analysis/run", json=run_payload).status_code, 401)
+            self.assertEqual(client.post("/api/v1/analysis/run", json=run_payload, headers=view_h).status_code, 403)
+            self.assertEqual(client.post("/api/v1/analysis/run", json=run_payload, headers=ana_h).status_code, 403)
+
+            run_resp = client.post("/api/v1/analysis/run", json=run_payload, headers=adm_h)
+            self.assertEqual(run_resp.status_code, 202)
+            job_id = run_resp.json()["analysis_id"]
+
+            job = None
+            for _ in range(40):
+                job = client.get(f"/api/v1/analysis/{job_id}", headers=ana_h).json()
+                if job["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(job)
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["events_processed"], len(hits))
+            self.assertGreaterEqual(job["entities_processed"], 1)
+            self.assertGreaterEqual(job["anomalies_detected"], 1)
+
+            # Confirm vault DB was never created and no plaintext labels leaked into analytics SQLite
+            vault_db = db_path.with_name(f"{db_path.stem}_identity_vault.db")
+            self.assertFalse(vault_db.exists())
+            with closing(sqlite3.connect(db_path)) as conn:
+                tables = [
+                    r[0]
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+                ]
+                db_dump = "\n".join(
+                    str(conn.execute(f"SELECT * FROM {t}").fetchall())
+                    for t in tables
+                )
+            for sensitive in (secret_user, secret_host, secret_ip, TEST_HMAC_KEY):
+                self.assertNotIn(sensitive, db_dump)
+                self.assertNotIn(sensitive.lower(), db_dump.lower())
+
+            # B. GET /api/v1/entities RBAC + pseudonymous contract + no label fallback
+            self.assertEqual(client.get("/api/v1/entities").status_code, 401)
+            self.assertEqual(client.get("/api/v1/entities", headers=view_h).status_code, 403)
+            for hdr in (ana_h, adm_h):
+                ent_resp = client.get("/api/v1/entities", headers=hdr)
+                self.assertEqual(ent_resp.status_code, 200)
+                ent_body = ent_resp.json()
+                self.assertGreaterEqual(ent_body["count"], 1)
+                self.assertEqual(len(ent_body["entities"]), ent_body["count"])
+                for item in ent_body["entities"]:
+                    self.assertNotIn("display_label", item)
+                    self.assertRegex(item["entity_key_hash"], r"^[a-f0-9]{64}$")
+                for sensitive in (secret_user, secret_host, secret_ip):
+                    self.assertNotIn(sensitive, ent_resp.text)
+
+            self.assertEqual(
+                client.get(f"/api/v1/entities?search={secret_user}", headers=ana_h).json()["count"],
+                0,
+            )
+            first_entity_hash = client.get("/api/v1/entities", headers=ana_h).json()["entities"][0]["entity_key_hash"]
+            ent_detail = client.get(f"/api/v1/entities/{first_entity_hash}", headers=ana_h)
+            self.assertEqual(ent_detail.status_code, 200)
+            self.assertNotIn("display_label", ent_detail.json())
+
+            # C. GET /api/v1/ips RBAC + behavioral metrics + no raw IP leakage
+            self.assertEqual(client.get("/api/v1/ips").status_code, 401)
+            self.assertEqual(client.get("/api/v1/ips", headers=view_h).status_code, 403)
+            for hdr in (ana_h, adm_h):
+                ip_resp = client.get("/api/v1/ips", headers=hdr)
+                self.assertEqual(ip_resp.status_code, 200)
+                ip_body = ip_resp.json()
+                self.assertEqual(ip_body["count"], 1)
+                ip_item = ip_body["ips"][0]
+                self.assertNotIn("display_label", ip_item)
+                self.assertEqual(ip_item["behavior"]["ip_auth_failures"], 6)
+                self.assertGreater(ip_item["risk_score"], 0.0)
+                self.assertNotIn(secret_ip, ip_resp.text)
+                self.assertNotIn(secret_user, ip_resp.text)
+
+            self.assertEqual(
+                client.get(f"/api/v1/ips?search={secret_ip}", headers=ana_h).json()["count"],
+                0,
+            )
+            ip_hash = client.get("/api/v1/ips", headers=ana_h).json()["ips"][0]["entity_key_hash"]
+            ip_detail = client.get(f"/api/v1/ips/{ip_hash}", headers=ana_h)
+            self.assertEqual(ip_detail.status_code, 200)
+            self.assertNotIn("display_label", ip_detail.json())
+            self.assertNotIn(secret_ip, ip_detail.text)
+
+            # D. GET /api/v1/overview RBAC + completeness + no plaintext leakage
+            self.assertEqual(client.get("/api/v1/overview").status_code, 401)
+            for hdr in (view_h, ana_h, adm_h):
+                ov_resp = client.get("/api/v1/overview", headers=hdr)
+                self.assertEqual(ov_resp.status_code, 200)
+                ov = ov_resp.json()
+                self.assertGreaterEqual(ov["total_entities"], 1)
+                self.assertGreaterEqual(ov["anomalies_detected"], 1)
+                self.assertGreaterEqual(len(ov["high_risk_ips"]), 1)
+                for bucket in ("high_risk_users", "high_risk_hosts", "high_risk_ips", "recent_anomalies"):
+                    for entry in ov[bucket]:
+                        self.assertNotIn("display_label", entry)
+                for sensitive in (secret_user, secret_host, secret_ip):
+                    self.assertNotIn(sensitive, ov_resp.text)
+
+            # F. Database failure remains distinguishable from intentionally disabled vault
+            #    and never exposes stack traces, keys, or exception internals.
+            corrupt_db = Path(tmpdir) / "corrupt_analytics.db"
+            corrupt_app = create_app(
+                analytics_db_path=corrupt_db,
+                checkpoint_db_path=cp_path,
+                hmac_key=TEST_HMAC_KEY,
+                viewer_token=VIEWER_TOK,
+                analyst_token=ANALYST_TOK,
+                admin_token=ADMIN_TOK,
+            )
+            # Remove WAL/SHM sidecars if present and overwrite DB file with invalid bytes
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{corrupt_db}{suffix}")
+                if sidecar.exists():
+                    sidecar.unlink()
+            corrupt_db.write_bytes(b"corrupted-not-a-sqlite-file")
+            corrupt_client = TestClient(corrupt_app, raise_server_exceptions=False)
+            for path, hdr in (
+                ("/api/v1/entities", ana_h),
+                ("/api/v1/ips", ana_h),
+                ("/api/v1/overview", view_h),
+            ):
+                err_resp = corrupt_client.get(path, headers=hdr)
+                self.assertEqual(err_resp.status_code, 500)
+                self.assertEqual(err_resp.json(), {"detail": "Internal server error."})
+                self.assertNotIn("Traceback", err_resp.text)
+                self.assertNotIn("sqlite", err_resp.text.lower())
+                self.assertNotIn(TEST_HMAC_KEY, err_resp.text)
 
 
 if __name__ == "__main__":

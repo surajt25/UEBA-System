@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Globe, ShieldAlert } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, Globe, ShieldAlert } from "lucide-react";
 import {
   Bar,
   BarChart,
@@ -12,8 +12,12 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { uebaApi } from "../api/client";
-import type { IpAnalyticsDetail, IpAnalyticsRow } from "../types/ueba";
+import { getErrorMessage, isAbortError, uebaApi } from "../api/client";
+import type {
+  AnomalyEvidenceResponse,
+  IpAnalyticsDetail,
+  IpAnalyticsRow,
+} from "../types/ueba";
 import { entityDisplay, formatUtcTimestamp, IpScopeBadge, SeverityBadge } from "./Badges";
 import {
   aggregateFeatureTrend,
@@ -60,46 +64,76 @@ export function IpAnalyticsPanel({
   const [peerPage, setPeerPage] = useState(1);
   const [scope, setScope] = useState<"all" | "internal" | "external" | "risky">("all");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sortBy, setSortBy] = useState<
     "risk_score" | "failed_auth" | "firewall_blocked" | "event_count"
   >("risk_score");
   const [detail, setDetail] = useState<IpAnalyticsDetail | null>(null);
+  const [selectedBaselineKey, setSelectedBaselineKey] = useState<string>("");
+  const [expandedAnomalyId, setExpandedAnomalyId] = useState<string | null>(null);
+  const [evidenceByAnomaly, setEvidenceByAnomaly] = useState<
+    Record<string, AnomalyEvidenceResponse>
+  >({});
+  const [evidenceLoadingId, setEvidenceLoadingId] = useState<string | null>(null);
   const [timeRange, setTimeRange] = useState<TimeRangeState>(() => defaultTimeRange("30d"));
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const prevIpHashRef = useRef<string | null>(null);
 
   useEffect(() => {
-    let active = true;
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     setListLoading(true);
+    setError(null);
     uebaApi
-      .ips({
-        scope,
-        search: search || undefined,
-        sort_by: sortBy,
-        limit: 200,
-      })
+      .ips(
+        {
+          scope,
+          search: debouncedSearch || undefined,
+          sort_by: sortBy,
+          limit: 200,
+        },
+        { signal: controller.signal }
+      )
       .then((res) => {
-        if (active) {
+        if (!controller.signal.aborted) {
           setIps(res.ips);
           setListPage(1);
         }
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load IP analytics.");
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setError(getErrorMessage(err, "Failed to load IP analytics."));
+        }
       })
       .finally(() => {
-        if (active) setListLoading(false);
+        if (!controller.signal.aborted) setListLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, [scope, search, sortBy]);
+  }, [scope, debouncedSearch, sortBy]);
 
   const rangeQuery = useMemo(() => resolveTimeRangeQuery(timeRange), [timeRange]);
 
   useEffect(() => {
-    if (!selectedIpHash) {
+    const ipChanged = prevIpHashRef.current !== selectedIpHash;
+    prevIpHashRef.current = selectedIpHash;
+    if (ipChanged) {
       setDetail(null);
+      setSelectedBaselineKey("");
+      setExpandedAnomalyId(null);
+      setEvidenceByAnomaly({});
+      setEvidenceLoadingId(null);
+    }
+    if (!selectedIpHash) {
+      setLoadingDetail(false);
       return;
     }
     if (
@@ -111,29 +145,70 @@ export function IpAnalyticsPanel({
       setError("Custom 'From' time must be earlier than 'To' time.");
       return;
     }
-    let active = true;
+    const controller = new AbortController();
     setLoadingDetail(true);
     setError(null);
     setPeerPage(1);
     uebaApi
-      .ipDetail(selectedIpHash, {
-        start_time: rangeQuery.start_time,
-        end_time: rangeQuery.end_time,
-        limit: rangeQuery.limit,
-      })
+      .ipDetail(
+        selectedIpHash,
+        {
+          start_time: rangeQuery.start_time,
+          end_time: rangeQuery.end_time,
+          limit: rangeQuery.limit,
+        },
+        { signal: controller.signal }
+      )
       .then((d) => {
-        if (active) setDetail(d);
+        if (!controller.signal.aborted) {
+          setDetail(d);
+        }
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load IP details.");
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setError(getErrorMessage(err, "Failed to load IP details."));
+        }
       })
       .finally(() => {
-        if (active) setLoadingDetail(false);
+        if (!controller.signal.aborted) setLoadingDetail(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [selectedIpHash, timeRange.preset, rangeQuery.start_time, rangeQuery.end_time, rangeQuery.limit]);
+
+  async function loadAnomalyEvidence(anomalyId: string, searchAfter?: string) {
+    setEvidenceLoadingId(anomalyId);
+    setError(null);
+    try {
+      const res = await uebaApi.anomalyEvidence(anomalyId, {
+        page_size: 15,
+        search_after: searchAfter,
+      });
+      setEvidenceByAnomaly((prev) => {
+        const existing = prev[anomalyId];
+        if (searchAfter && existing) {
+          return {
+            ...prev,
+            [anomalyId]: {
+              ...res,
+              events: [...existing.events, ...res.events],
+            },
+          };
+        }
+        return {
+          ...prev,
+          [anomalyId]: res,
+        };
+      });
+    } catch (err) {
+      if (!isAbortError(err)) {
+        setError(getErrorMessage(err, "Failed to load anomaly evidence."));
+      }
+    } finally {
+      setEvidenceLoadingId(null);
+    }
+  }
 
   const selectedRow = ips.find((ip) => ip.entity_key_hash === selectedIpHash);
   const totalAuthFailures = ips.reduce((acc, ip) => acc + (ip.behavior.ip_auth_failures ?? 0), 0);
@@ -206,6 +281,49 @@ export function IpAnalyticsPanel({
         })),
       ]
     : [];
+
+  const availableBaselines = useMemo(() => {
+    if (!detail) return [];
+    return [...(detail.baselines ?? []), ...(detail.peer_baselines ?? [])];
+  }, [detail]);
+
+  const primaryBaseline = useMemo(() => {
+    if (availableBaselines.length === 0) return undefined;
+    return (
+      availableBaselines.find(
+        (b) => `${b.baseline_level}:${b.source_id}` === selectedBaselineKey
+      ) ?? availableBaselines[0]
+    );
+  }, [availableBaselines, selectedBaselineKey]);
+
+  const baselineComparisonData = useMemo(() => {
+    if (!primaryBaseline || !detail) return [];
+    const matching = detail.features.filter((w) => w.source_id === primaryBaseline.source_id);
+    return Object.entries(primaryBaseline.feature_stats)
+      .map(([name, st]) => {
+        let sum = 0;
+        let peak = 0;
+        for (const w of matching) {
+          const val = Number(w.feature_vector[name] ?? 0);
+          sum += val;
+          if (val > peak) peak = val;
+        }
+        const periodAvg = matching.length > 0 ? Number((sum / matching.length).toFixed(2)) : 0;
+        const periodPeak = Number(peak.toFixed(2));
+        return {
+          feature: name,
+          median: Number(st.median.toFixed(2)),
+          p95: Number(st.p95.toFixed(2)),
+          periodAvg,
+          periodPeak,
+          weight: Math.max(st.p95, st.median, periodPeak, st.mean),
+        };
+      })
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 8);
+  }, [detail, primaryBaseline]);
+
+  const hasIpBehaviorData = ipBehaviorChart.some((d) => d.count > 0);
 
   const pagedPeers = useMemo(() => {
     const start = (peerPage - 1) * PEER_PAGE_SIZE;
@@ -317,8 +435,16 @@ export function IpAnalyticsPanel({
                         return (
                           <tr
                             key={ip.entity_key_hash}
+                            tabIndex={0}
+                            aria-selected={selected}
                             onClick={() => onSelectIp(ip.entity_key_hash)}
-                            className={`cursor-pointer transition-colors ${
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                onSelectIp(ip.entity_key_hash);
+                              }
+                            }}
+                            className={`cursor-pointer transition-colors focus:outline-none focus:bg-[#1A222C] ${
                               selected ? "bg-[#1A222C]" : "hover:bg-[#1A222C]/60"
                             }`}
                           >
@@ -367,7 +493,11 @@ export function IpAnalyticsPanel({
 
         {/* IP Detail Workspace */}
         <div className="xl:col-span-6 space-y-5">
-          {!detail ? (
+          {loadingDetail && !detail ? (
+            <Card>
+              <LoadingBlock label="Loading IP profile, baselines, and detections..." />
+            </Card>
+          ) : !detail ? (
             <Card>
               <EmptyState
                 title="No IP Selected"
@@ -506,10 +636,10 @@ export function IpAnalyticsPanel({
               <Card>
                 <CardHeader title={`IP Behavioral Activity Breakdown (${rangeQuery.label})`} />
                 <div className="p-4">
-                  {ipBehaviorChart.length === 0 ? (
+                  {!hasIpBehaviorData ? (
                     <EmptyState
                       title="No behavioral counters"
-                      description={`No behavioral windows stored in ${rangeQuery.label.toLowerCase()}.`}
+                      description={`No non-zero IP behavioral counters were recorded in ${rangeQuery.label.toLowerCase()}.`}
                     />
                   ) : (
                     <div className="h-52">
@@ -538,33 +668,255 @@ export function IpAnalyticsPanel({
                 </div>
               </Card>
 
+              {/* IP & Peer Behavioral Baseline Comparison */}
+              <Card>
+                <CardHeader
+                  title={`IP Behavioral Baseline Comparison (${rangeQuery.label})`}
+                  subtitle={
+                    primaryBaseline
+                      ? `${primaryBaseline.baseline_level === "peer" ? "Peer Baseline" : "Individual Baseline"} • Source: ${primaryBaseline.source_id} • ${primaryBaseline.learning_status} • Confidence ${(primaryBaseline.confidence_score * 100).toFixed(0)}% • v${primaryBaseline.version} (${primaryBaseline.sample_count} windows)`
+                      : "Individual & peer-group baseline distributions"
+                  }
+                  action={
+                    availableBaselines.length > 1 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {availableBaselines.map((b) => {
+                          const key = `${b.baseline_level}:${b.source_id}`;
+                          const active =
+                            primaryBaseline &&
+                            `${primaryBaseline.baseline_level}:${primaryBaseline.source_id}` === key;
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              onClick={() => setSelectedBaselineKey(key)}
+                              className={`px-2 py-0.5 rounded text-[11px] border transition-colors ${
+                                active
+                                  ? "bg-[#1A222C] text-[#5B9E9A] border-[#5B9E9A]"
+                                  : "bg-[#0D1117] text-[#929EAD] border-[#28313D] hover:text-[#E2E8F0]"
+                              }`}
+                            >
+                              {b.baseline_level === "peer" ? `peer:${b.source_id}` : b.source_id}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : undefined
+                  }
+                />
+                <div className="p-4">
+                  {baselineComparisonData.length === 0 ? (
+                    <EmptyState
+                      title="No computed baseline stored for this IP yet"
+                      description="Run historical or multi-day analysis to compute IP and peer-group behavioral baselines."
+                    />
+                  ) : (
+                    <div className="h-56">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={baselineComparisonData}
+                          margin={{ left: 26, right: 8, bottom: 14 }}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} vertical={false} />
+                          <XAxis
+                            dataKey="feature"
+                            stroke={CHART_COLORS.axis}
+                            fontSize={10}
+                            interval={0}
+                            angle={-15}
+                            textAnchor="end"
+                            height={44}
+                          />
+                          <YAxis stroke={CHART_COLORS.axis} fontSize={10} />
+                          <Tooltip
+                            cursor={CHART_BAR_CURSOR}
+                            contentStyle={CHART_TOOLTIP_STYLE}
+                          />
+                          <Legend wrapperStyle={{ fontSize: "11px" }} />
+                          <Bar dataKey="median" fill={CHART_COLORS.slateBar} name="Baseline Median" />
+                          <Bar dataKey="p95" fill={CHART_COLORS.info} name="Baseline p95" />
+                          <Bar dataKey="periodAvg" fill={CHART_COLORS.success} name="Selected Period Avg" />
+                          <Bar dataKey="periodPeak" fill={CHART_COLORS.warning} name="Selected Period Peak" />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </div>
+              </Card>
+
               {/* Suspicious IP Activities */}
               <Card className="overflow-hidden">
                 <CardHeader
                   title={`Suspicious IP Activities (${detail.anomalies.length})`}
+                  subtitle="Expand any detection to inspect feature deviations and load matching Elasticsearch evidence"
                   icon={<ShieldAlert className="w-4 h-4" />}
                 />
-                <div className="max-h-52 overflow-y-auto divide-y divide-[#28313D]/60">
+                <div className="max-h-96 overflow-y-auto divide-y divide-[#28313D]/60">
                   {detail.anomalies.length === 0 ? (
                     <EmptyState title="No suspicious detections recorded for this IP." />
                   ) : (
-                    detail.anomalies.map((a) => (
-                      <div
-                        key={a.anomaly_id}
-                        className="px-4 py-2.5 text-xs flex items-start justify-between gap-3"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-[#E2E8F0] font-medium">
-                            {a.anomaly_type}{" "}
-                            <span className="text-[#687586] font-mono text-[11px]">
-                              ({formatUtcTimestamp(a.window_start)})
-                            </span>
-                          </p>
-                          <p className="text-[#929EAD] text-[11px] mt-0.5">{a.reason}</p>
+                    detail.anomalies.map((a) => {
+                      const isExpanded = expandedAnomalyId === a.anomaly_id;
+                      const evState = evidenceByAnomaly[a.anomaly_id];
+                      const deviations = Object.entries(a.feature_deviations ?? {});
+                      return (
+                        <div key={a.anomaly_id} className="px-4 py-2.5 text-xs space-y-2">
+                          <div className="flex items-start justify-between gap-3">
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              onClick={() =>
+                                setExpandedAnomalyId(isExpanded ? null : a.anomaly_id)
+                              }
+                              className="min-w-0 text-left flex items-start gap-1.5 group focus:outline-none"
+                            >
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 mt-0.5 text-[#5B9E9A] shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 mt-0.5 text-[#687586] group-hover:text-[#5B9E9A] shrink-0" />
+                              )}
+                              <div className="min-w-0">
+                                <p className="text-[#E2E8F0] font-medium">
+                                  {a.anomaly_type}{" "}
+                                  <span className="text-[#687586] font-mono text-[11px]">
+                                    ({formatUtcTimestamp(a.window_start)})
+                                  </span>
+                                </p>
+                                <p className="text-[#929EAD] text-[11px] mt-0.5">{a.reason}</p>
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono text-[11px] text-[#929EAD] tabular-nums">
+                                Score {(a.score * 100).toFixed(0)}
+                              </span>
+                              <SeverityBadge severity={a.severity} />
+                            </div>
+                          </div>
+
+                          {isExpanded && (
+                            <div className="ml-5 p-2.5 rounded bg-[#0D1117] border border-[#28313D] space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#929EAD]">
+                                <span>
+                                  Source: <strong className="text-[#E2E8F0]">{a.source_id}</strong>{" "}
+                                  · Detector:{" "}
+                                  <strong className="text-[#E2E8F0]">{a.detector_type}</strong> ·
+                                  Confidence:{" "}
+                                  <strong className="text-[#E2E8F0]">
+                                    {(a.confidence * 100).toFixed(0)}%
+                                  </strong>
+                                </span>
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  size="xs"
+                                  onClick={() => loadAnomalyEvidence(a.anomaly_id)}
+                                  disabled={evidenceLoadingId === a.anomaly_id}
+                                >
+                                  {evidenceLoadingId === a.anomaly_id
+                                    ? "Loading Evidence..."
+                                    : evState
+                                    ? "Refresh Matching Evidence"
+                                    : "Load Matching Evidence"}
+                                </Button>
+                              </div>
+
+                              {deviations.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {deviations.slice(0, 6).map(([feat, metrics]) => (
+                                    <span
+                                      key={feat}
+                                      className="px-2 py-0.5 rounded bg-[#151B23] border border-[#28313D] font-mono text-[10px] text-[#929EAD]"
+                                    >
+                                      {feat}: obs={String(metrics.observed ?? "—")}
+                                      {metrics.baseline_p95 !== undefined
+                                        ? ` | p95=${metrics.baseline_p95}`
+                                        : ""}
+                                      {metrics.z_score !== undefined
+                                        ? ` | z=${metrics.z_score}`
+                                        : ""}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              {evState && (
+                                <div className="space-y-1.5 pt-1 border-t border-[#28313D]">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                    <span className="text-[#5B9E9A] font-medium">
+                                      Evidence ({evState.source_id}) — {evState.evidence_status} ·{" "}
+                                      {evState.total_hits} hits
+                                    </span>
+                                    {evState.next_search_after && (
+                                      <Button
+                                        type="button"
+                                        variant="secondary"
+                                        size="xs"
+                                        onClick={() =>
+                                          loadAnomalyEvidence(
+                                            a.anomaly_id,
+                                            evState.next_search_after ?? undefined
+                                          )
+                                        }
+                                        disabled={evidenceLoadingId === a.anomaly_id}
+                                      >
+                                        Load Next Page
+                                      </Button>
+                                    )}
+                                  </div>
+                                  {evState.events.length === 0 ? (
+                                    <p className="text-[11px] text-[#687586]">
+                                      No raw Elasticsearch hits returned ({evState.evidence_status}).
+                                    </p>
+                                  ) : (
+                                    <div className="max-h-44 overflow-auto border border-[#28313D] rounded">
+                                      <table className="w-full text-[11px] text-left">
+                                        <thead className="bg-[#10151C] text-[#687586] uppercase sticky top-0 border-b border-[#28313D]">
+                                          <tr>
+                                            <th className="px-2 py-1">Timestamp</th>
+                                            <th className="px-2 py-1">User</th>
+                                            <th className="px-2 py-1">Host</th>
+                                            <th className="px-2 py-1">Source → Dest</th>
+                                            <th className="px-2 py-1">Details</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-[#28313D]/60">
+                                          {evState.events.map((ev, idx) => (
+                                            <tr key={idx}>
+                                              <td className="px-2 py-1 font-mono text-[#929EAD] whitespace-nowrap">
+                                                {ev.timestamp ?? "—"}
+                                              </td>
+                                              <td className="px-2 py-1 font-mono text-[#E2E8F0]">
+                                                {ev.user ?? "—"}
+                                              </td>
+                                              <td className="px-2 py-1 font-mono text-[#E2E8F0]">
+                                                {ev.host ?? "—"}
+                                              </td>
+                                              <td className="px-2 py-1 font-mono text-[#929EAD]">
+                                                {ev.source_ip ?? "—"} → {ev.destination_ip ?? "—"}
+                                                {ev.destination_port !== null
+                                                  ? `:${ev.destination_port}`
+                                                  : ""}
+                                              </td>
+                                              <td className="px-2 py-1 text-[#929EAD] max-w-[160px] truncate">
+                                                {ev.url_path ??
+                                                  ev.process_name ??
+                                                  ev.event_action ??
+                                                  ev.event_code ??
+                                                  "—"}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
-                        <SeverityBadge severity={a.severity} />
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </Card>
@@ -593,8 +945,15 @@ export function IpAnalyticsPanel({
                         pagedPeers.map((p, idx) => (
                           <tr
                             key={`${p.peerHash}-${p.relation}-${idx}`}
+                            tabIndex={p.peerHash ? 0 : undefined}
                             onClick={() => p.peerHash && onInspectEntity(p.peerHash)}
-                            className="hover:bg-[#1A222C] cursor-pointer transition-colors"
+                            onKeyDown={(e) => {
+                              if (p.peerHash && (e.key === "Enter" || e.key === " ")) {
+                                e.preventDefault();
+                                onInspectEntity(p.peerHash);
+                              }
+                            }}
+                            className="hover:bg-[#1A222C] cursor-pointer transition-colors focus:outline-none focus:bg-[#1A222C]"
                           >
                             <td className="px-3.5 py-2 font-mono text-[#5B9E9A]" title={p.display}>
                               {p.display}

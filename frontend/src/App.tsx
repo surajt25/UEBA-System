@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import {
   Activity,
   AlertOctagon,
@@ -16,18 +16,40 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { getStoredToken, setStoredToken, uebaApi } from "./api/client";
-import { AlertsAndIncidentsPanel } from "./components/AlertsAndIncidentsPanel";
-import { AnalysisTriggerModal } from "./components/AnalysisTriggerModal";
-import { AnomaliesPanel } from "./components/AnomaliesPanel";
+import {
+  ApiError,
+  getErrorMessage,
+  getStoredToken,
+  setStoredToken,
+  setUnauthorizedHandler,
+  uebaApi,
+} from "./api/client";
 import { AuthGate } from "./components/AuthGate";
 import { shortHash } from "./components/Badges";
-import { EntityAnalyticsPanel } from "./components/EntityAnalyticsPanel";
-import { IpAnalyticsPanel } from "./components/IpAnalyticsPanel";
-import { NetworkAndAuthPanel } from "./components/NetworkAndAuthPanel";
-import { OverviewPanel } from "./components/OverviewPanel";
-import { Button, ErrorBanner } from "./components/ui/Primitives";
+import { Button, ErrorBanner, LoadingBlock } from "./components/ui/Primitives";
 import type { AuthSession, OverviewResponse, StatisticsResponse } from "./types/ueba";
+
+const OverviewPanel = lazy(() =>
+  import("./components/OverviewPanel").then((m) => ({ default: m.OverviewPanel }))
+);
+const IpAnalyticsPanel = lazy(() =>
+  import("./components/IpAnalyticsPanel").then((m) => ({ default: m.IpAnalyticsPanel }))
+);
+const EntityAnalyticsPanel = lazy(() =>
+  import("./components/EntityAnalyticsPanel").then((m) => ({ default: m.EntityAnalyticsPanel }))
+);
+const AnomaliesPanel = lazy(() =>
+  import("./components/AnomaliesPanel").then((m) => ({ default: m.AnomaliesPanel }))
+);
+const NetworkAndAuthPanel = lazy(() =>
+  import("./components/NetworkAndAuthPanel").then((m) => ({ default: m.NetworkAndAuthPanel }))
+);
+const AlertsAndIncidentsPanel = lazy(() =>
+  import("./components/AlertsAndIncidentsPanel").then((m) => ({ default: m.AlertsAndIncidentsPanel }))
+);
+const AnalysisTriggerModal = lazy(() =>
+  import("./components/AnalysisTriggerModal").then((m) => ({ default: m.AnalysisTriggerModal }))
+);
 
 type TabId = "overview" | "entities" | "ips" | "anomalies" | "telemetry" | "incidents";
 
@@ -61,6 +83,8 @@ const TAB_META: Record<TabId, { label: string; subtitle: string }> = {
 export function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [checkingSession, setCheckingSession] = useState(true);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [startupError, setStartupError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>("overview");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -72,18 +96,61 @@ export function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [shellError, setShellError] = useState<string | null>(null);
 
+  const clearAuthAndWorkspaceState = useCallback((notice: string | null = null) => {
+    setStoredToken("");
+    setSession(null);
+    setOverview(null);
+    setStatistics(null);
+    setSelectedEntityHash(null);
+    setSelectedIpHash(null);
+    setAnalyzeOpen(false);
+    setShellError(null);
+    setStartupError(null);
+    setMobileNavOpen(false);
+    setTab("overview");
+    setSessionNotice(notice);
+  }, []);
+
   useEffect(() => {
+    setUnauthorizedHandler((err) => {
+      clearAuthAndWorkspaceState(
+        err.detail && err.detail !== "Authentication required."
+          ? `Session expired (${err.detail}). Please sign in again.`
+          : "Your session expired or the API token was revoked. Please sign in again."
+      );
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearAuthAndWorkspaceState]);
+
+  const verifyStoredSession = useCallback(async () => {
     const existing = getStoredToken();
     if (!existing) {
       setCheckingSession(false);
       return;
     }
-    uebaApi
-      .authMe()
-      .then((s) => setSession(s))
-      .catch(() => setStoredToken(""))
-      .finally(() => setCheckingSession(false));
-  }, []);
+    setCheckingSession(true);
+    setStartupError(null);
+    try {
+      const s = await uebaApi.authMe();
+      setSession(s);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearAuthAndWorkspaceState(
+          "Stored session is no longer valid. Please sign in again."
+        );
+      } else {
+        setStartupError(
+          getErrorMessage(err, "Unable to reach UEBA backend to verify session.")
+        );
+      }
+    } finally {
+      setCheckingSession(false);
+    }
+  }, [clearAuthAndWorkspaceState]);
+
+  useEffect(() => {
+    verifyStoredSession();
+  }, [verifyStoredSession]);
 
   const refreshAll = useCallback(async () => {
     if (!session) return;
@@ -94,7 +161,7 @@ export function App() {
       setOverview(ov);
       setStatistics(st);
     } catch (err) {
-      setShellError(err instanceof Error ? err.message : "Failed to refresh dashboard data.");
+      setShellError(getErrorMessage(err, "Failed to refresh dashboard data."));
     } finally {
       setRefreshing(false);
     }
@@ -117,13 +184,7 @@ export function App() {
   }
 
   function handleLogout() {
-    setStoredToken("");
-    setSession(null);
-    setOverview(null);
-    setStatistics(null);
-    setSelectedEntityHash(null);
-    setSelectedIpHash(null);
-    setTab("overview");
+    clearAuthAndWorkspaceState(null);
   }
 
   if (checkingSession) {
@@ -134,8 +195,35 @@ export function App() {
     );
   }
 
+  if (startupError && !session) {
+    return (
+      <div className="min-h-screen bg-[#0D1117] flex items-center justify-center p-6">
+        <div className="w-full max-w-md rounded-md bg-[#151B23] border border-[#28313D] p-5 space-y-4">
+          <ErrorBanner message={startupError} />
+          <div className="flex items-center justify-end gap-2">
+            <Button type="button" variant="ghost" size="sm" onClick={handleLogout}>
+              Sign Out
+            </Button>
+            <Button type="button" variant="primary" size="sm" onClick={verifyStoredSession}>
+              Retry Session Check
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!session) {
-    return <AuthGate onAuthenticated={(s) => setSession(s)} />;
+    return (
+      <AuthGate
+        sessionNotice={sessionNotice}
+        onDismissNotice={() => setSessionNotice(null)}
+        onAuthenticated={(s) => {
+          setSessionNotice(null);
+          setSession(s);
+        }}
+      />
+    );
   }
 
   const navItems: Array<{
@@ -399,40 +487,46 @@ export function App() {
             </div>
           )}
 
-          {tab === "overview" && (
-            <OverviewPanel
-              overview={overview}
-              statistics={statistics}
-              onSelectEntity={openEntityDetail}
-              onSelectIp={openIpDetail}
-            />
-          )}
-          {tab === "ips" && (
-            <IpAnalyticsPanel
-              selectedIpHash={selectedIpHash}
-              onSelectIp={setSelectedIpHash}
-              onInspectEntity={openEntityDetail}
-            />
-          )}
-          {tab === "entities" && (
-            <EntityAnalyticsPanel
-              selectedEntityHash={selectedEntityHash}
-              onSelectEntity={setSelectedEntityHash}
-            />
-          )}
-          {tab === "anomalies" && <AnomaliesPanel onSelectEntity={openEntityDetail} />}
-          {tab === "telemetry" && <NetworkAndAuthPanel stats={statistics} />}
-          {tab === "incidents" && (
-            <AlertsAndIncidentsPanel onSelectEntity={openEntityDetail} onMutated={refreshAll} />
-          )}
+          <Suspense fallback={<LoadingBlock label="Loading module..." />}>
+            {tab === "overview" && (
+              <OverviewPanel
+                overview={overview}
+                statistics={statistics}
+                onSelectEntity={openEntityDetail}
+                onSelectIp={openIpDetail}
+              />
+            )}
+            {tab === "ips" && (
+              <IpAnalyticsPanel
+                selectedIpHash={selectedIpHash}
+                onSelectIp={setSelectedIpHash}
+                onInspectEntity={openEntityDetail}
+              />
+            )}
+            {tab === "entities" && (
+              <EntityAnalyticsPanel
+                selectedEntityHash={selectedEntityHash}
+                onSelectEntity={setSelectedEntityHash}
+              />
+            )}
+            {tab === "anomalies" && <AnomaliesPanel onSelectEntity={openEntityDetail} />}
+            {tab === "telemetry" && <NetworkAndAuthPanel stats={statistics} />}
+            {tab === "incidents" && (
+              <AlertsAndIncidentsPanel onSelectEntity={openEntityDetail} onMutated={refreshAll} />
+            )}
+          </Suspense>
         </main>
       </div>
 
-      <AnalysisTriggerModal
-        open={analyzeOpen}
-        onClose={() => setAnalyzeOpen(false)}
-        onCompleted={refreshAll}
-      />
+      {session.role === "admin" && analyzeOpen && (
+        <Suspense fallback={null}>
+          <AnalysisTriggerModal
+            open={analyzeOpen}
+            onClose={() => setAnalyzeOpen(false)}
+            onCompleted={refreshAll}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

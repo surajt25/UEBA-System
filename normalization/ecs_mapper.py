@@ -618,6 +618,11 @@ class PowerShellAdapter(BaseECSAdapter):
             host_os_family=base.host_os_family or "windows",
             agent_id=base.agent_id,
             process_name=base.process_name or "powershell.exe",
+            process_executable=base.process_executable,
+            process_command_line=base.process_command_line,
+            process_parent_name=base.process_parent_name,
+            process_parent_pid=base.process_parent_pid,
+            process_parent_executable=base.process_parent_executable,
         )
 
 

@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 
 from api.main import create_app
+from api.services.analytics_queries import AnalyticsQueryService
 from config import settings as settings_module
 from config.settings import AppConfig, FeatureStoreConfig, IdentityVaultConfig
 from detection.rule_engine import RuleConfig, RuleEngine
@@ -218,9 +219,25 @@ class TestIPAnalyticsAndVault(unittest.TestCase):
             self.assertGreater(ips[0]["risk_score"], 0.0)
             self.assertEqual(ips[0]["behavior"]["ip_auth_failures"], 6)
 
-            ip_detail = client.get(f"/api/v1/ips/{ips[0]['entity_key_hash']}", headers=ana_h).json()
+            ip_hash = ips[0]["entity_key_hash"]
+            ip_detail = client.get(f"/api/v1/ips/{ip_hash}", headers=ana_h).json()
             self.assertEqual(ip_detail["display_label"], "93.184.216.77")
+            self.assertIn("peer_baselines", ip_detail)
+            self.assertIsInstance(ip_detail["peer_baselines"], list)
             self.assertGreaterEqual(len(ip_detail["anomalies"]), 1)
+            self.assertIsInstance(ip_detail["anomalies"][0]["feature_deviations"], dict)
+            self.assertIsInstance(ip_detail["anomalies"][0]["baseline_comparison"], dict)
+            self.assertIsInstance(ip_detail["anomalies"][0]["mitre_attack"], dict)
+
+            # Direct query_service.get_ip_detail() defaults to include_labels=False (defense-in-depth)
+            direct_qs = AnalyticsQueryService(
+                db_path=db_path,
+                checkpoint_db_path=cp_path,
+                identity_vault=app.state.analysis_runner.identity_vault,
+            )
+            unlabeled_ip_detail = direct_qs.get_ip_detail(ip_hash)
+            self.assertIsNotNone(unlabeled_ip_detail)
+            self.assertNotIn("display_label", unlabeled_ip_detail)
 
             # Viewer never receives display_label on /overview, while analyst does
             ov_viewer = client.get("/api/v1/overview", headers=view_h).json()

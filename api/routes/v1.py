@@ -315,6 +315,7 @@ def build_v1_router(
         item = alert_manager.get_alert(alert_id)
         if item is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found.")
+        query_service._attach_labels_to_items([item], include_labels=True)
         return item
 
     @router.get("/alerts/{alert_id}/related-events")
@@ -330,14 +331,20 @@ def build_v1_router(
             anom = anomaly_store.get_anomaly(anom_id)
             if anom is not None:
                 related_anomalies.append(anom)
+        query_service._attach_labels_to_items(related_anomalies, include_labels=True)
         timeline = query_service.get_entity_timeline(alert["entity_key_hash"], limit=50)
-        return {
+        resolved = query_service.resolve_labels([alert["entity_key_hash"]], include_labels=True)
+        label_info = resolved.get(alert["entity_key_hash"]) or {}
+        payload = {
             "alert_id": alert_id,
             "entity_key_hash": alert["entity_key_hash"],
             "related_anomalies": related_anomalies,
             "related_event_refs": alert.get("related_event_refs", []),
             "entity_timeline": timeline,
         }
+        if label_info.get("label"):
+            payload["display_label"] = label_info["label"]
+        return payload
 
     @router.post("/alerts/{alert_id}/status")
     def update_alert_status(
@@ -346,12 +353,14 @@ def build_v1_router(
         principal: AuthenticatedPrincipal = Depends(require_analyst),
     ) -> dict:
         try:
-            return alert_manager.update_status(
+            updated = alert_manager.update_status(
                 alert_id=alert_id,
                 new_status=payload.status,
                 actor=principal.actor,
                 comment=payload.comment,
             )
+            query_service._attach_labels_to_items([updated], include_labels=True)
+            return updated
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
@@ -388,6 +397,7 @@ def build_v1_router(
         item = incident_manager.get_incident(incident_id)
         if item is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+        query_service._attach_labels_to_items([item], include_labels=True)
         return item
 
     @router.post("/incidents/{incident_id}/status")
@@ -397,12 +407,14 @@ def build_v1_router(
         principal: AuthenticatedPrincipal = Depends(require_analyst),
     ) -> dict:
         try:
-            return incident_manager.update_incident_status(
+            updated = incident_manager.update_incident_status(
                 incident_id=incident_id,
                 new_status=payload.status,
                 actor=principal.actor,
                 note=payload.note,
             )
+            query_service._attach_labels_to_items([updated], include_labels=True)
+            return updated
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 

@@ -1,14 +1,20 @@
 import { useState } from "react";
 import { KeyRound, Shield } from "lucide-react";
-import { setStoredToken, uebaApi } from "../api/client";
+import { getErrorMessage, setStoredToken, uebaApi } from "../api/client";
 import type { AuthSession } from "../types/ueba";
 import { Button, ErrorBanner } from "./ui/Primitives";
 
 interface AuthGateProps {
   onAuthenticated: (session: AuthSession) => void;
+  sessionNotice?: string | null;
+  onDismissNotice?: () => void;
 }
 
-export function AuthGate({ onAuthenticated }: AuthGateProps) {
+export function AuthGate({
+  onAuthenticated,
+  sessionNotice,
+  onDismissNotice,
+}: AuthGateProps) {
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -16,14 +22,16 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    onDismissNotice?.();
     setLoading(true);
     try {
       setStoredToken(token);
       const session = await uebaApi.authMe();
+      setToken("");
       onAuthenticated(session);
     } catch (err) {
       setStoredToken("");
-      setError(err instanceof Error ? err.message : "Authentication failed.");
+      setError(getErrorMessage(err, "Authentication failed."));
     } finally {
       setLoading(false);
     }
@@ -38,7 +46,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
           </div>
           <div>
             <h1 className="text-sm font-semibold text-[#E2E8F0] tracking-tight">
-              UEBA-VELOX Console
+              UEBA Console
             </h1>
             <p className="text-[11px] text-[#929EAD]">
               Security Behavioral Analytics — Authenticated Access
@@ -46,7 +54,11 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
+        <form onSubmit={handleSubmit} autoComplete="off" className="p-6 space-y-4">
+          {sessionNotice && (
+            <ErrorBanner message={sessionNotice} onDismiss={onDismissNotice} />
+          )}
+
           <div>
             <label
               htmlFor="ueba-api-token"
@@ -58,11 +70,15 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
               <KeyRound className="w-4 h-4 text-[#687586] absolute left-3 top-2.5" />
               <input
                 id="ueba-api-token"
+                name="ueba_api_token"
                 type="password"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
                 required
                 autoFocus
+                autoComplete="off"
+                spellCheck={false}
+                autoCapitalize="none"
                 placeholder="Enter viewer, analyst, or admin bearer token"
                 className="w-full pl-9 pr-3 py-2 bg-[#0D1117] border border-[#28313D] rounded text-xs text-[#E2E8F0] placeholder-[#687586] focus:outline-none focus:border-[#5B9E9A]"
               />

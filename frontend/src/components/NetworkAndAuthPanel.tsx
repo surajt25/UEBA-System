@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { uebaApi } from "../api/client";
+import { getErrorMessage, isAbortError, uebaApi } from "../api/client";
 import type { StatisticsResponse } from "../types/ueba";
 import { formatUtcTimestamp } from "./Badges";
 import {
@@ -36,12 +36,12 @@ export function NetworkAndAuthPanel({ stats: initialStats }: { stats: Statistics
   const rangeQuery = useMemo(() => resolveTimeRangeQuery(timeRange), [timeRange]);
 
   useEffect(() => {
-    if (timeRange.preset === "all") {
+    if (timeRange.preset === "all" && initialStats) {
       setStats(initialStats);
+      setError(null);
+      setLoading(false);
+      return;
     }
-  }, [initialStats, timeRange.preset]);
-
-  useEffect(() => {
     if (
       timeRange.preset === "custom" &&
       rangeQuery.start_time &&
@@ -51,28 +51,33 @@ export function NetworkAndAuthPanel({ stats: initialStats }: { stats: Statistics
       setError("Custom 'From' time must be earlier than 'To' time.");
       return;
     }
-    let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     uebaApi
-      .statistics({
-        start_time: rangeQuery.start_time,
-        end_time: rangeQuery.end_time,
-      })
+      .statistics(
+        {
+          start_time: rangeQuery.start_time,
+          end_time: rangeQuery.end_time,
+        },
+        { signal: controller.signal }
+      )
       .then((res) => {
-        if (active) {
+        if (!controller.signal.aborted) {
           setStats(res);
           setSessionPage(1);
         }
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load telemetry statistics.");
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setError(getErrorMessage(err, "Failed to load telemetry statistics."));
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [timeRange.preset, rangeQuery.start_time, rangeQuery.end_time, initialStats]);
 
@@ -89,9 +94,19 @@ export function NetworkAndAuthPanel({ stats: initialStats }: { stats: Statistics
 
   if (!stats) {
     return (
-      <Card>
-        <LoadingBlock label="Loading authentication and network telemetry statistics..." />
-      </Card>
+      <div className="space-y-4">
+        {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+        <Card>
+          {loading ? (
+            <LoadingBlock label="Loading authentication and network telemetry statistics..." />
+          ) : (
+            <EmptyState
+              title="Telemetry statistics unavailable"
+              description="Refresh or choose a different time range to load authentication and network statistics."
+            />
+          )}
+        </Card>
+      </div>
     );
   }
 
@@ -119,6 +134,9 @@ export function NetworkAndAuthPanel({ stats: initialStats }: { stats: Statistics
     hour: `${String(h.hour).padStart(2, "0")}:00`,
     events: h.events,
   }));
+  const hasAuthChartData = authChartData.some((d) => d.count > 0);
+  const hasNetworkChartData = networkChartData.some((d) => d.count > 0);
+  const hasHourlyActivity = hourlyActivity.some((d) => d.events > 0);
 
   const authEvents = stats.authentication.authentication_events ?? 0;
   const failedEvents = stats.authentication.failed_logons ?? 0;
@@ -165,61 +183,80 @@ export function NetworkAndAuthPanel({ stats: initialStats }: { stats: Statistics
         <Card>
           <CardHeader title="Authentication & Logon Type Distribution" />
           <div className="p-4 h-64">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={authChartData} margin={{ bottom: 14 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} vertical={false} />
-                <XAxis
-                  dataKey="name"
-                  stroke={CHART_COLORS.axis}
-                  fontSize={10}
-                  interval={0}
-                  angle={-15}
-                  textAnchor="end"
-                  height={44}
-                />
-                <YAxis stroke={CHART_COLORS.axis} fontSize={10} />
-                <Tooltip
-                  cursor={CHART_BAR_CURSOR}
-                  contentStyle={CHART_TOOLTIP_STYLE}
-                />
-                <Bar dataKey="count" fill={CHART_COLORS.accent} name="Events" radius={[2, 2, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+            {!hasAuthChartData ? (
+              <EmptyState
+                title="No authentication events in range"
+                description="No logon distributions were recorded for the selected time window."
+              />
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={authChartData} margin={{ bottom: 14 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} vertical={false} />
+                  <XAxis
+                    dataKey="name"
+                    stroke={CHART_COLORS.axis}
+                    fontSize={10}
+                    interval={0}
+                    angle={-15}
+                    textAnchor="end"
+                    height={44}
+                  />
+                  <YAxis stroke={CHART_COLORS.axis} fontSize={10} />
+                  <Tooltip
+                    cursor={CHART_BAR_CURSOR}
+                    contentStyle={CHART_TOOLTIP_STYLE}
+                  />
+                  <Bar dataKey="count" fill={CHART_COLORS.accent} name="Events" radius={[2, 2, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
           </div>
         </Card>
 
         <Card>
           <CardHeader title="Network, Firewall & DNS Telemetry" />
           <div className="p-4 h-64">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={networkChartData} margin={{ bottom: 14 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} vertical={false} />
-                <XAxis
-                  dataKey="name"
-                  stroke={CHART_COLORS.axis}
-                  fontSize={10}
-                  interval={0}
-                  angle={-18}
-                  textAnchor="end"
-                  height={46}
-                />
-                <YAxis stroke={CHART_COLORS.axis} fontSize={10} />
-                <Tooltip
-                  cursor={CHART_BAR_CURSOR}
-                  contentStyle={CHART_TOOLTIP_STYLE}
-                />
-                <Bar dataKey="count" fill={CHART_COLORS.success} name="Events" radius={[2, 2, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+            {!hasNetworkChartData ? (
+              <EmptyState
+                title="No network or firewall events in range"
+                description="No network, firewall, or DNS activity matched the selected time window."
+              />
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={networkChartData} margin={{ bottom: 14 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} vertical={false} />
+                  <XAxis
+                    dataKey="name"
+                    stroke={CHART_COLORS.axis}
+                    fontSize={10}
+                    interval={0}
+                    angle={-18}
+                    textAnchor="end"
+                    height={46}
+                  />
+                  <YAxis stroke={CHART_COLORS.axis} fontSize={10} />
+                  <Tooltip
+                    cursor={CHART_BAR_CURSOR}
+                    contentStyle={CHART_TOOLTIP_STYLE}
+                  />
+                  <Bar dataKey="count" fill={CHART_COLORS.success} name="Events" radius={[2, 2, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
           </div>
         </Card>
       </div>
 
       {/* Hourly Activity */}
-      {hourlyActivity.length > 0 && (
-        <Card>
-          <CardHeader title="Hourly Behavioral Activity Heatmap (UTC Hours 00–23)" />
-          <div className="p-4 h-48">
+      <Card>
+        <CardHeader title="Hourly Behavioral Activity Heatmap (UTC Hours 00–23)" />
+        <div className="p-4 h-48">
+          {!hasHourlyActivity ? (
+            <EmptyState
+              title="No hourly behavioral activity"
+              description="No feature-window events were recorded across UTC hours 00–23 in this period."
+            />
+          ) : (
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={hourlyActivity}>
                 <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} vertical={false} />
@@ -232,9 +269,9 @@ export function NetworkAndAuthPanel({ stats: initialStats }: { stats: Statistics
                 <Bar dataKey="events" fill={CHART_COLORS.info} name="Host Events" radius={[2, 2, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
-          </div>
-        </Card>
-      )}
+          )}
+        </div>
+      </Card>
 
       {/* Sessions Table */}
       <Card className="overflow-hidden">

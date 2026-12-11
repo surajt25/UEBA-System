@@ -36,6 +36,54 @@ from storage.schema import (
 
 logger = logging.getLogger(__name__)
 
+COMPLETENESS_META_KEY = "__completeness__"
+_ALLOWED_COMPLETENESS_STATUSES = frozenset({"complete", "truncated", "unknown", "incomplete"})
+_ALLOWED_DIM_META_KEYS = frozenset({
+    "status",
+    "sub_aggregation",
+    "reason",
+    "buckets_returned",
+    "configured_size",
+    "sum_other_doc_count",
+    "doc_count_error_upper_bound",
+})
+
+
+def _sanitize_completeness_metadata(meta: Any) -> Optional[dict[str, Any]]:
+    """Validate and sanitize per-window completeness metadata (zero raw event payloads)."""
+    if not isinstance(meta, dict):
+        return None
+    overall = str(meta.get("overall") or "unknown").strip().lower()
+    if overall not in _ALLOWED_COMPLETENESS_STATUSES:
+        overall = "unknown"
+    clean: dict[str, Any] = {
+        "overall": overall,
+        "slice_partial": bool(meta.get("slice_partial", False)),
+    }
+    raw_dims = meta.get("dimensions")
+    if isinstance(raw_dims, dict) and raw_dims:
+        clean_dims: dict[str, dict[str, Any]] = {}
+        for dim_name, dim_info in raw_dims.items():
+            if not isinstance(dim_name, str) or not dim_name.strip() or not isinstance(dim_info, dict):
+                continue
+            d_status = str(dim_info.get("status") or "unknown").strip().lower()
+            if d_status not in _ALLOWED_COMPLETENESS_STATUSES:
+                d_status = "unknown"
+            entry: dict[str, Any] = {"status": d_status}
+            for k in _ALLOWED_DIM_META_KEYS:
+                if k == "status" or k not in dim_info:
+                    continue
+                val = dim_info[k]
+                if val is None or isinstance(val, (int, bool)):
+                    entry[k] = val
+                elif isinstance(val, str):
+                    # Keep only bounded identifier/reason tokens; never store raw telemetry strings.
+                    entry[k] = val[:120]
+            clean_dims[dim_name.strip()] = entry
+        if clean_dims:
+            clean["dimensions"] = clean_dims
+    return clean
+
 
 # 1. FEATURE STORE RESULT
 
@@ -885,12 +933,14 @@ class FeatureStore:
     ) -> int:
         """
         Idempotently replace/upsert pre-aggregated Elasticsearch behavioral buckets
-        without writing per-event rows to `processed_events` or `entity_window_distinct_sets`.
+        without writing per-event rows to `processed_events`, while optionally
+        recording bounded per-window `entity_window_distinct_sets` entries.
         """
 
         now_iso = datetime.now(timezone.utc).isoformat()
         written = 0
         incoming_keys: set[tuple[str, str, str]] = set()
+        distinct_tuples: set[tuple[str, str, str, int, str, str, str, str]] = set()
 
         with self.db_session() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -905,11 +955,38 @@ class FeatureStore:
                     for k, v in (row.get("counters") or {}).items()
                     if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
                 }
-                distinct_counts = {
+                distinct_counts: dict[str, Any] = {
                     k: int(v)
                     for k, v in (row.get("distinct_counts") or {}).items()
-                    if not isinstance(v, bool) and isinstance(v, (int, float))
+                    if not isinstance(v, bool)
+                    and isinstance(v, (int, float))
+                    and str(k) != COMPLETENESS_META_KEY
                 }
+                sanitized_comp = _sanitize_completeness_metadata(row.get("completeness"))
+                if sanitized_comp is not None:
+                    distinct_counts[COMPLETENESS_META_KEY] = sanitized_comp
+                raw_distinct_sets = row.get("distinct_sets") or {}
+                if isinstance(raw_distinct_sets, dict):
+                    for metric_name, values in raw_distinct_sets.items():
+                        self._validate_metric_name(metric_name)
+                        if not isinstance(values, (list, tuple, set, frozenset)):
+                            raise ValueError(f"distinct_sets['{metric_name}'] must be a sequence.")
+                        for val in values:
+                            if isinstance(val, str) and val.strip():
+                                val_hash = self.hash_identifier(
+                                    f"{metric_name}:{val.strip()}",
+                                    "distinct_value",
+                                )
+                                distinct_tuples.add((
+                                    source_id,
+                                    ent_type,
+                                    ent_hash,
+                                    int(window_minutes),
+                                    w_start,
+                                    w_end,
+                                    metric_name,
+                                    val_hash,
+                                ))
                 extremes = row.get("extremes") or {}
                 incoming_keys.add((ent_type, ent_hash, w_start))
 
@@ -949,6 +1026,16 @@ class FeatureStore:
                 ))
                 written += 1
 
+            if distinct_tuples:
+                connection.executemany("""
+                    INSERT OR IGNORE INTO entity_window_distinct_sets (
+                        source_id, entity_type, entity_key_hash,
+                        window_minutes, window_start, window_end,
+                        metric_name, value_hash, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, [(*t, now_iso) for t in distinct_tuples])
+
             # Remove obsolete es_aggregation buckets inside a replaced slice if events disappeared.
             if slice_start and slice_end and replace_entity_types:
                 ph = ",".join("?" for _ in replace_entity_types)
@@ -962,16 +1049,27 @@ class FeatureStore:
                       AND window_start >= ?
                       AND window_start < ?
                 """, (source_id, int(window_minutes), *replace_entity_types, slice_start, slice_end)).fetchall()
-                stale_ids = [
-                    (er["id"],)
+                stale_rows = [
+                    er
                     for er in existing
                     if (er["entity_type"], er["entity_key_hash"], er["window_start"]) not in incoming_keys
                 ]
-                if stale_ids:
+                if stale_rows:
                     connection.executemany(
                         "DELETE FROM entity_behavioral_windows WHERE id = ?",
-                        stale_ids,
+                        [(er["id"],) for er in stale_rows],
                     )
+                    connection.executemany("""
+                        DELETE FROM entity_window_distinct_sets
+                        WHERE source_id = ?
+                          AND entity_type = ?
+                          AND entity_key_hash = ?
+                          AND window_minutes = ?
+                          AND window_start = ?
+                    """, [
+                        (source_id, er["entity_type"], er["entity_key_hash"], int(window_minutes), er["window_start"])
+                        for er in stale_rows
+                    ])
 
         return written
 
@@ -1033,10 +1131,24 @@ class FeatureStore:
             item["extremes"] = json.loads(item.pop("extremes_json"))
             raw_agg_dist = item.pop("agg_distinct_counts_json", "{}")
             agg_dist = json.loads(raw_agg_dist) if raw_agg_dist else {}
+            comp_meta: Optional[dict[str, Any]] = None
             merged_distinct = dict(distinct_by_window.get(item["window_start"], {}))
             if isinstance(agg_dist, dict):
+                raw_comp = agg_dist.get(COMPLETENESS_META_KEY)
+                if isinstance(raw_comp, dict):
+                    comp_meta = _sanitize_completeness_metadata(raw_comp)
                 for dk, dv in agg_dist.items():
-                    merged_distinct[dk] = int(dv)
+                    if str(dk) == COMPLETENESS_META_KEY:
+                        continue
+                    if not isinstance(dv, bool) and isinstance(dv, (int, float)):
+                        merged_distinct[dk] = int(dv)
+            if comp_meta is None:
+                origin = str(item.get("aggregation_origin") or "events").strip().lower()
+                if origin == "es_aggregation":
+                    comp_meta = {"overall": "unknown", "legacy_unverified": True}
+                else:
+                    comp_meta = {"overall": "complete"}
+            item["aggregation_completeness"] = comp_meta
             item["distinct_counts"] = merged_distinct
             results.append(item)
 

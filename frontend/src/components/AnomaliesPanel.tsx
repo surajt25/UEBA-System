@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Database, FileSearch, Info } from "lucide-react";
-import { uebaApi } from "../api/client";
+import { getErrorMessage, isAbortError, uebaApi } from "../api/client";
 import type {
   AnalysisJob,
   AnomalyEvidenceResponse,
@@ -83,31 +83,50 @@ export function AnomaliesPanel({ onSelectEntity }: AnomaliesPanelProps) {
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    Promise.all([
-      uebaApi.anomalies({
-        severity: severity || undefined,
-        detector_type: detector || undefined,
-        limit: 500,
-      }),
-      uebaApi.listAnalysis(),
-    ])
-      .then(([anomRes, runRes]) => {
-        if (!active) return;
-        setAnomalies(anomRes.anomalies);
-        setPage(1);
-        if (runRes.runs.length > 0) {
+    uebaApi
+      .listAnalysis()
+      .then((runRes) => {
+        if (active && runRes.runs.length > 0) {
           setLatestRun(runRes.runs[0]);
         }
       })
-      .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load anomalies.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
+      .catch(() => {
+        // Run metadata banner is informational.
       });
     return () => {
       active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    uebaApi
+      .anomalies(
+        {
+          severity: severity || undefined,
+          detector_type: detector || undefined,
+          limit: 500,
+        },
+        { signal: controller.signal }
+      )
+      .then((anomRes) => {
+        if (!controller.signal.aborted) {
+          setAnomalies(anomRes.anomalies);
+          setPage(1);
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setError(getErrorMessage(err, "Failed to load anomalies."));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => {
+      controller.abort();
     };
   }, [severity, detector]);
 
@@ -133,7 +152,7 @@ export function AnomaliesPanel({ onSelectEntity }: AnomaliesPanelProps) {
         return { ...prev, [anomalyId]: res };
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to query evidence from Elasticsearch.");
+      setError(getErrorMessage(err, "Failed to query evidence from Elasticsearch."));
     } finally {
       setLoadingEvidenceId(null);
     }
@@ -345,8 +364,16 @@ export function AnomaliesPanel({ onSelectEntity }: AnomaliesPanelProps) {
                       return (
                         <Fragment key={a.anomaly_id}>
                           <tr
+                            tabIndex={0}
+                            aria-expanded={isExpanded}
                             onClick={() => setExpandedId(isExpanded ? null : a.anomaly_id)}
-                            className={`cursor-pointer transition-colors ${
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setExpandedId(isExpanded ? null : a.anomaly_id);
+                              }
+                            }}
+                            className={`cursor-pointer transition-colors focus:outline-none focus:bg-[#1A222C] ${
                               isExpanded ? "bg-[#1A222C]" : "hover:bg-[#1A222C]/60"
                             }`}
                           >

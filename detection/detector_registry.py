@@ -34,8 +34,8 @@ DETECTION_CHECKS: dict[str, DetectionCheckSpec] = {
         check_id="auth_failures",
         name="Authentication Failures & Brute Force",
         description=(
-            "Detects repeated logon failures, high failed-auth ratios, "
-            "Kerberos pre-auth failures, and brute-force source IPs."
+            "Detects repeated logon failures, high failed-auth ratios, Kerberos "
+            "pre-auth failures, failure-to-success sequences, and brute-force source IPs."
         ),
         compatible_sources=("authentication",),
         detector_kinds=("rule",),
@@ -63,7 +63,8 @@ DETECTION_CHECKS: dict[str, DetectionCheckSpec] = {
         name="Statistical & ML Behavioral Baselines",
         description=(
             "Compares each window against strictly prior individual, peer-group, "
-            "and organization baselines using Robust Z-score, IQR, and Isolation Forest."
+            "and organization baselines (Robust Z-score, IQR, Isolation Forest) "
+            "plus configured working schedules and learned off-shift activity."
         ),
         compatible_sources=(
             "authentication",
@@ -104,8 +105,10 @@ DETECTION_CHECKS: dict[str, DetectionCheckSpec] = {
         check_id="lateral_and_endpoint",
         name="Lateral Movement, Process, DNS & File Rules",
         description=(
-            "Detects unusual RDP logons, host/destination fan-out, suspicious process "
-            "chains, DNS NXDOMAIN bursts, bulk file writes, and sensitive path access."
+            "Detects unusual RDP logons, first-time host access, newly discovered "
+            "hosts, host/destination fan-out, first-seen processes, endpoint discovery "
+            "commands, suspicious process chains, DNS NXDOMAIN bursts, bulk file writes, "
+            "and sensitive path access."
         ),
         compatible_sources=(
             "authentication",
@@ -128,6 +131,7 @@ ALL_CHECK_IDS: tuple[str, ...] = tuple(DETECTION_CHECKS.keys())
 ANOMALY_TYPE_TO_CHECK_ID: dict[str, str] = {
     "repeated_failed_authentication": "auth_failures",
     "kerberos_preauth_failures": "auth_failures",
+    "failed_then_success_authentication": "auth_failures",
     "ip_brute_force_source": "ip_behavior",
     "ip_password_spraying": "ip_behavior",
     "ip_network_scanning": "ip_behavior",
@@ -136,6 +140,7 @@ ANOMALY_TYPE_TO_CHECK_ID: dict[str, str] = {
     "suspected_traffic_flood": "traffic_burst",
     "firewall_event_burst": "traffic_burst",
     "unusual_login_hour": "behavioral_deviation",
+    "off_shift_activity": "behavioral_deviation",
     "statistical_behavioral_deviation": "behavioral_deviation",
     "ml_isolation_forest_outlier": "behavioral_deviation",
     "unusual_remote_logon": "lateral_and_endpoint",
@@ -143,6 +148,10 @@ ANOMALY_TYPE_TO_CHECK_ID: dict[str, str] = {
     "unusual_destination_fanout": "lateral_and_endpoint",
     "abnormal_firewall_denies": "lateral_and_endpoint",
     "suspicious_process_execution": "lateral_and_endpoint",
+    "new_process_execution": "lateral_and_endpoint",
+    "new_host_access": "lateral_and_endpoint",
+    "newly_discovered_host": "lateral_and_endpoint",
+    "endpoint_reconnaissance_command": "lateral_and_endpoint",
     "unusual_bulk_file_activity": "lateral_and_endpoint",
     "sensitive_file_path_access": "lateral_and_endpoint",
     "dns_nxdomain_burst": "lateral_and_endpoint",

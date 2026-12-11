@@ -142,6 +142,7 @@ export interface IpAnalyticsRow {
 export interface IpAnalyticsDetail extends EntityDetail {
   features: FeatureWindow[];
   baselines: BaselineRecord[];
+  peer_baselines?: BaselineRecord[];
   anomalies: AnomalyRecord[];
 }
 
@@ -229,6 +230,15 @@ export interface AlertRecord {
     note: string | null;
     created_at: string;
   }>;
+}
+
+export interface AlertRelatedEventsResponse {
+  alert_id: string;
+  entity_key_hash: string;
+  display_label?: string;
+  related_anomalies: AnomalyRecord[];
+  related_event_refs: Array<Record<string, unknown>>;
+  entity_timeline: Array<Record<string, unknown>>;
 }
 
 export interface IncidentRecord {

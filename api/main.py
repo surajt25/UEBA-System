@@ -18,6 +18,7 @@ from api.middleware.security import (
     ApiAuditLogger,
     AuditMiddleware,
     RateLimitMiddleware,
+    SecurityHeadersMiddleware,
     SlidingWindowRateLimiter,
     TokenAuthenticator,
 )
@@ -74,6 +75,7 @@ def create_app(
     audit_logger = ApiAuditLogger(db_path=db_path)
     app.add_middleware(AuditMiddleware, audit_logger=audit_logger)
     app.add_middleware(RateLimitMiddleware, limiter=limiter)
+    app.add_middleware(SecurityHeadersMiddleware)
 
     @app.exception_handler(Exception)
     async def safe_unhandled_exception_handler(_request: Request, _exc: Exception) -> JSONResponse:

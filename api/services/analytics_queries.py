@@ -484,7 +484,7 @@ class AnalyticsQueryService:
         search: Optional[str] = None,
         sort_by: str = "risk_score",
         limit: int = 100,
-        include_labels: bool = True,
+        include_labels: bool = False,
     ) -> list[dict[str, Any]]:
         """Aggregate per-IP behavioral telemetry, risk scores, and peer counts."""
 
@@ -657,7 +657,7 @@ class AnalyticsQueryService:
     def get_ip_detail(
         self,
         entity_hash: str,
-        include_labels: bool = True,
+        include_labels: bool = False,
         start_time: Optional[str] = None,
         end_time: Optional[str] = None,
         limit: int = 1000,
@@ -677,6 +677,7 @@ class AnalyticsQueryService:
             end_time=end_iso,
         )
         baselines = self.get_entity_baseline(entity_hash, window_minutes=15)
+        peer_baselines = self.get_peer_baselines(entity_hash, window_minutes=15)
         anomalies: list[dict[str, Any]] = []
         with self._db_session() as conn:
             if self._table_exists(conn, "anomalies"):
@@ -690,16 +691,34 @@ class AnalyticsQueryService:
                     params.append(end_iso)
                 arows = conn.execute(f"""
                     SELECT anomaly_id, detector_type, anomaly_type, source_id,
-                           window_start, window_end, severity, score, confidence, reason, detected_at
+                           entity_type, entity_key_hash,
+                           window_start, window_end, severity, score, confidence, reason,
+                           feature_deviations_json, baseline_comparison_json, detected_at
                     FROM anomalies
                     WHERE {' AND '.join(clauses)}
                     ORDER BY detected_at DESC
                     LIMIT 50
                 """, tuple(params)).fetchall()
-                anomalies = [dict(r) for r in arows]
+                for r in arows:
+                    item = dict(r)
+                    raw_fd = item.pop("feature_deviations_json", "{}")
+                    raw_bc = item.pop("baseline_comparison_json", "{}")
+                    try:
+                        item["feature_deviations"] = json.loads(raw_fd) if raw_fd else {}
+                    except Exception:
+                        item["feature_deviations"] = {}
+                    try:
+                        bc = json.loads(raw_bc) if raw_bc else {}
+                    except Exception:
+                        bc = {}
+                    item["baseline_comparison"] = bc if isinstance(bc, dict) else {}
+                    if isinstance(bc, dict) and bc.get("mitre_attack"):
+                        item["mitre_attack"] = bc["mitre_attack"]
+                    anomalies.append(item)
 
         detail["features"] = features
         detail["baselines"] = baselines
+        detail["peer_baselines"] = peer_baselines
         detail["anomalies"] = anomalies
         return detail
 
@@ -853,7 +872,10 @@ class AnalyticsQueryService:
                     agg_dist = json.loads(row["agg_distinct_counts_json"])
                     if isinstance(agg_dist, dict):
                         for dk, dv in agg_dist.items():
-                            merged_distinct[dk] = int(dv)
+                            if str(dk).startswith("__"):
+                                continue
+                            if not isinstance(dv, bool) and isinstance(dv, (int, float)):
+                                merged_distinct[dk] = int(dv)
                 except Exception:
                     pass
             item = {

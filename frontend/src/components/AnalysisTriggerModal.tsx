@@ -11,7 +11,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { uebaApi } from "../api/client";
+import { ApiError, getErrorMessage, isAbortError, uebaApi } from "../api/client";
 import type {
   AnalysisJob,
   DetectionCheckSpec,
@@ -84,9 +84,11 @@ export function AnalysisTriggerModal({
 
   useEffect(() => {
     if (!open) return;
+    let active = true;
     setConfirmCancel(false);
     Promise.all([uebaApi.sources(), uebaApi.analysisChecks(), uebaApi.listAnalysis()])
       .then(([srcRes, chkRes, runsRes]) => {
+        if (!active) return;
         setSources(srcRes.sources.filter((s) => s.enabled));
         setChecksCatalog(chkRes.checks);
         setSelectedChecks((prev) =>
@@ -102,17 +104,30 @@ export function AnalysisTriggerModal({
           setActiveJob(runsRes.runs[0]);
         }
       })
-      .catch((err) =>
-        setError(err instanceof Error ? err.message : "Failed to load analysis options.")
-      );
+      .catch((err) => {
+        if (active && !isAbortError(err)) {
+          setError(getErrorMessage(err, "Failed to load analysis options."));
+        }
+      });
+    return () => {
+      active = false;
+    };
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
+    let active = true;
     uebaApi
       .storedHistoryRange(selectedIds)
-      .then(setStoredRange)
-      .catch(() => setStoredRange(null));
+      .then((range) => {
+        if (active) setStoredRange(range);
+      })
+      .catch(() => {
+        if (active) setStoredRange(null);
+      });
+    return () => {
+      active = false;
+    };
   }, [open, selectedIds, rescoreOnly]);
 
   useEffect(() => {
@@ -125,20 +140,34 @@ export function AnalysisTriggerModal({
     ) {
       return;
     }
+    let active = true;
+    let consecutiveFailures = 0;
     const timer = setInterval(() => {
       uebaApi
         .getAnalysis(activeJob.analysis_id)
         .then((job) => {
+          if (!active) return;
+          consecutiveFailures = 0;
           setActiveJob(job);
           if (job.status === "completed" || job.status === "cancelled") {
             onCompleted();
           }
         })
-        .catch(() => {
-          // Keep current job display if transient poll fails.
+        .catch((err) => {
+          if (!active || isAbortError(err)) return;
+          consecutiveFailures += 1;
+          if (
+            (err instanceof ApiError && (err.isForbidden || err.status === 404)) ||
+            consecutiveFailures >= 3
+          ) {
+            setError(getErrorMessage(err, "Unable to poll analysis job status."));
+          }
         });
     }, 1500);
-    return () => clearInterval(timer);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
   }, [open, activeJob, onCompleted]);
 
   const resolvedPreview = useMemo(() => {
@@ -238,9 +267,21 @@ export function AnalysisTriggerModal({
         rescore_only: rescoreOnly,
         query_strategy: "auto",
       };
-      if (useCustomDates && customStartUtc && customEndUtc) {
-        payload.start_time = new Date(`${customStartUtc}:00Z`).toISOString();
-        payload.end_time = new Date(`${customEndUtc}:00Z`).toISOString();
+      if (useCustomDates) {
+        if (!customStartUtc || !customEndUtc) {
+          setError("Please select both a custom UTC start and end timestamp.");
+          setSubmitting(false);
+          return;
+        }
+        const startMs = Date.parse(`${customStartUtc}:00Z`);
+        const endMs = Date.parse(`${customEndUtc}:00Z`);
+        if (Number.isNaN(startMs) || Number.isNaN(endMs) || startMs >= endMs) {
+          setError("Custom UTC 'From' time must be earlier than 'To' time.");
+          setSubmitting(false);
+          return;
+        }
+        payload.start_time = new Date(startMs).toISOString();
+        payload.end_time = new Date(endMs).toISOString();
       } else {
         payload.lookback_days = lookbackDays;
         if (mode === "recent") {
@@ -251,7 +292,7 @@ export function AnalysisTriggerModal({
       setActiveJob(job);
       setRecentJobs((prev) => [job, ...prev.filter((j) => j.analysis_id !== job.analysis_id)]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to start analysis.");
+      setError(getErrorMessage(err, "Failed to start analysis."));
     } finally {
       setSubmitting(false);
     }

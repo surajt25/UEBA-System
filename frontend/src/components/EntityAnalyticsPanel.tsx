@@ -12,7 +12,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { uebaApi } from "../api/client";
+import { getErrorMessage, isAbortError, uebaApi } from "../api/client";
 import type { BaselineRecord, EntityDetail, EntityRow, FeatureWindow } from "../types/ueba";
 import { entityDisplay, formatUtcTimestamp, SeverityBadge } from "./Badges";
 import {
@@ -59,8 +59,10 @@ export function EntityAnalyticsPanel({
   const [timelinePage, setTimelinePage] = useState(1);
   const [coarseFilter, setCoarseFilter] = useState("");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sortBy, setSortBy] = useState<"risk_score" | "event_count" | "last_seen_at">("risk_score");
   const [detail, setDetail] = useState<EntityDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [features, setFeatures] = useState<FeatureWindow[]>([]);
   const [baselines, setBaselines] = useState<BaselineRecord[]>([]);
   const [peerBaselines, setPeerBaselines] = useState<BaselineRecord[]>([]);
@@ -72,63 +74,82 @@ export function EntityAnalyticsPanel({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let active = true;
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     setListLoading(true);
+    setError(null);
     uebaApi
-      .entities({
-        coarse_type: coarseFilter || undefined,
-        search: search || undefined,
-        sort_by: sortBy,
-        limit: 200,
-      })
+      .entities(
+        {
+          coarse_type: coarseFilter || undefined,
+          search: debouncedSearch || undefined,
+          sort_by: sortBy,
+          limit: 200,
+        },
+        { signal: controller.signal }
+      )
       .then((res) => {
-        if (active) {
+        if (!controller.signal.aborted) {
           setEntities(res.entities);
           setEntityPage(1);
         }
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load entities.");
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setError(getErrorMessage(err, "Failed to load entities."));
+        }
       })
       .finally(() => {
-        if (active) setListLoading(false);
+        if (!controller.signal.aborted) setListLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, [coarseFilter, search, sortBy]);
+  }, [coarseFilter, debouncedSearch, sortBy]);
 
   useEffect(() => {
+    setDetail(null);
+    setFeatures([]);
+    setBaselines([]);
+    setPeerBaselines([]);
+    setTimeline([]);
+    setSelectedTrendSource("");
     if (!selectedEntityHash) {
-      setDetail(null);
-      setFeatures([]);
-      setBaselines([]);
-      setPeerBaselines([]);
-      setTimeline([]);
-      setSelectedTrendSource("");
+      setDetailLoading(false);
       return;
     }
-    let active = true;
+    const controller = new AbortController();
+    setDetailLoading(true);
     setError(null);
     setRelPage(1);
     setTimelinePage(1);
     Promise.all([
-      uebaApi.entityDetail(selectedEntityHash),
-      uebaApi.entityBaseline(selectedEntityHash, 15),
+      uebaApi.entityDetail(selectedEntityHash, { signal: controller.signal }),
+      uebaApi.entityBaseline(selectedEntityHash, 15, { signal: controller.signal }),
     ])
       .then(([d, b]) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setDetail(d);
         setBaselines(b.baselines);
         setSelectedBaselineSource(b.baselines[0]?.source_id ?? "");
         setPeerBaselines(b.peer_baselines ?? []);
-        setSelectedTrendSource("");
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load entity detail.");
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setError(getErrorMessage(err, "Failed to load entity detail."));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setDetailLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [selectedEntityHash]);
 
@@ -145,36 +166,47 @@ export function EntityAnalyticsPanel({
       setError("Custom 'From' time must be earlier than 'To' time.");
       return;
     }
-    let active = true;
+    const controller = new AbortController();
     setChartLoading(true);
     setError(null);
     setTimelinePage(1);
     Promise.all([
-      uebaApi.entityFeatures(selectedEntityHash, 15, {
-        source_id: selectedTrendSource || undefined,
-        start_time: rangeQuery.start_time,
-        end_time: rangeQuery.end_time,
-        limit: rangeQuery.limit,
-      }),
-      uebaApi.entityTimeline(selectedEntityHash, {
-        start_time: rangeQuery.start_time,
-        end_time: rangeQuery.end_time,
-        limit: 150,
-      }),
+      uebaApi.entityFeatures(
+        selectedEntityHash,
+        15,
+        {
+          source_id: selectedTrendSource || undefined,
+          start_time: rangeQuery.start_time,
+          end_time: rangeQuery.end_time,
+          limit: rangeQuery.limit,
+        },
+        { signal: controller.signal }
+      ),
+      uebaApi.entityTimeline(
+        selectedEntityHash,
+        {
+          start_time: rangeQuery.start_time,
+          end_time: rangeQuery.end_time,
+          limit: 150,
+        },
+        { signal: controller.signal }
+      ),
     ])
       .then(([f, t]) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setFeatures(f.windows);
         setTimeline(t.timeline);
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load time-range charts.");
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setError(getErrorMessage(err, "Failed to load time-range charts."));
+        }
       })
       .finally(() => {
-        if (active) setChartLoading(false);
+        if (!controller.signal.aborted) setChartLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [
     selectedEntityHash,
@@ -366,8 +398,16 @@ export function EntityAnalyticsPanel({
                         return (
                           <tr
                             key={`${ent.entity_type}-${ent.entity_key_hash}`}
+                            tabIndex={0}
+                            aria-selected={selected}
                             onClick={() => onSelectEntity(ent.entity_key_hash)}
-                            className={`cursor-pointer transition-colors ${
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                onSelectEntity(ent.entity_key_hash);
+                              }
+                            }}
+                            className={`cursor-pointer transition-colors focus:outline-none focus:bg-[#1A222C] ${
                               selected ? "bg-[#1A222C]" : "hover:bg-[#1A222C]/60"
                             }`}
                           >
@@ -408,7 +448,11 @@ export function EntityAnalyticsPanel({
 
         {/* Entity Detail Workspace */}
         <div className="xl:col-span-6 space-y-5">
-          {!detail ? (
+          {detailLoading && !detail ? (
+            <Card>
+              <LoadingBlock label="Loading entity profile and baselines..." />
+            </Card>
+          ) : !detail ? (
             <Card>
               <EmptyState
                 title="No Entity Selected"
@@ -611,7 +655,18 @@ export function EntityAnalyticsPanel({
                 />
                 <div className="p-4">
                   {baselineComparisonData.length === 0 ? (
-                    <EmptyState title="No computed baseline stored for this entity yet." />
+                    <EmptyState
+                      title={
+                        primaryBaseline
+                          ? "No baseline metrics matched the selected source"
+                          : "No computed baseline stored for this entity yet."
+                      }
+                      description={
+                        primaryBaseline
+                          ? "Try selecting another source tab or broadening the analysis period."
+                          : "Run analysis with prior baseline days to establish individual or peer behavioral baselines."
+                      }
+                    />
                   ) : (
                     <div className="h-56">
                       <ResponsiveContainer width="100%" height="100%">
@@ -697,8 +752,15 @@ export function EntityAnalyticsPanel({
                         {pagedRelationships.map((r, i) => (
                           <tr
                             key={`${r.hash}-${r.relation}-${i}`}
+                            tabIndex={r.hash ? 0 : undefined}
                             onClick={() => r.hash && onSelectEntity(r.hash)}
-                            className="hover:bg-[#1A222C] cursor-pointer transition-colors"
+                            onKeyDown={(e) => {
+                              if (r.hash && (e.key === "Enter" || e.key === " ")) {
+                                e.preventDefault();
+                                onSelectEntity(r.hash);
+                              }
+                            }}
+                            className="hover:bg-[#1A222C] cursor-pointer transition-colors focus:outline-none focus:bg-[#1A222C]"
                           >
                             <td className="px-3.5 py-2 font-mono text-[#5B9E9A]" title={r.label}>
                               {r.label}
@@ -732,29 +794,55 @@ export function EntityAnalyticsPanel({
                   {pagedTimeline.length === 0 ? (
                     <EmptyState title="No timeline entries in selected range." />
                   ) : (
-                    pagedTimeline.map((item, idx) => (
-                      <div
-                        key={idx}
-                        className="px-4 py-2 text-xs flex items-start justify-between gap-4"
-                      >
-                        <div className="min-w-0">
-                          <span className="font-mono text-[#687586] mr-2 whitespace-nowrap">
-                            {formatUtcTimestamp(String(item.timestamp ?? ""))}
-                          </span>
-                          <span className="uppercase text-[11px] text-[#5B9E9A] font-medium mr-2">
-                            {String(item.event_kind ?? "")}
-                          </span>
-                          <span className="text-[#E2E8F0] break-words">
-                            {String(
-                              item.reason ?? `source=${item.source_id} events=${item.event_count ?? ""}`
+                    pagedTimeline.map((item, idx) => {
+                      const countersObj =
+                        item.counters && typeof item.counters === "object"
+                          ? (item.counters as Record<string, number>)
+                          : null;
+                      const topCounters = countersObj
+                        ? Object.entries(countersObj)
+                            .filter(([, v]) => typeof v === "number" && v > 0)
+                            .sort((a, b) => b[1] - a[1])
+                            .slice(0, 4)
+                        : [];
+                      return (
+                        <div
+                          key={idx}
+                          className="px-4 py-2 text-xs flex items-start justify-between gap-4"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div>
+                              <span className="font-mono text-[#687586] mr-2 whitespace-nowrap">
+                                {formatUtcTimestamp(String(item.timestamp ?? ""))}
+                              </span>
+                              <span className="uppercase text-[11px] text-[#5B9E9A] font-medium mr-2">
+                                {String(item.event_kind ?? "")}
+                              </span>
+                              <span className="text-[#E2E8F0] break-words">
+                                {String(
+                                  item.reason ?? `source=${item.source_id} events=${item.event_count ?? ""}`
+                                )}
+                              </span>
+                            </div>
+                            {topCounters.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {topCounters.map(([k, v]) => (
+                                  <span
+                                    key={k}
+                                    className="px-1.5 py-0.5 rounded bg-[#0D1117] border border-[#28313D] font-mono text-[10px] text-[#929EAD]"
+                                  >
+                                    {k}: <strong className="text-[#E2E8F0]">{v}</strong>
+                                  </span>
+                                ))}
+                              </div>
                             )}
-                          </span>
+                          </div>
+                          {typeof item.severity === "string" && (
+                            <SeverityBadge severity={item.severity as EntityRow["risk_level"]} />
+                          )}
                         </div>
-                        {typeof item.severity === "string" && (
-                          <SeverityBadge severity={item.severity as EntityRow["risk_level"]} />
-                        )}
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
                 <PaginationBar

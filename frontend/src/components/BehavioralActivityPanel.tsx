@@ -29,6 +29,7 @@ import type {
   BehavioralActivityDetail,
   BehavioralActivityItem,
   BehavioralActivityListResponse,
+  BehavioralDataQualityStatus,
   Severity,
 } from "../types/ueba";
 import {
@@ -46,10 +47,15 @@ import {
   type TimeRangeState,
 } from "./TimeRangeSelector";
 import {
+  buildQualityDistributionItems,
+  CANONICAL_QUALITY_STATUSES,
   clampPageForTotal,
   createBehavioralPoller,
+  resolveCoverageReasonPresentation,
   resolveDataQualityPresentation,
   resolveDynamicTimeRange,
+  resolveQualityStatusPresentation,
+  resolveRemediationPresentation,
 } from "./behavioralActivityState";
 import {
   Button,
@@ -166,6 +172,7 @@ export function BehavioralActivityPanel({
   const [selectedSource, setSelectedSource] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<BehavioralActivityCategory | "">("");
   const [severity, setSeverity] = useState<Severity | "">("");
+  const [qualityStatus, setQualityStatus] = useState<BehavioralDataQualityStatus | "">("");
   const [entityType, setEntityType] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -241,6 +248,7 @@ export function BehavioralActivityPanel({
           {
             category: selectedCategory || undefined,
             severity: severity || undefined,
+            quality_status: qualityStatus || undefined,
             source_id: selectedSource || undefined,
             entity_type: entityType || undefined,
             search: debouncedSearch || undefined,
@@ -283,6 +291,7 @@ export function BehavioralActivityPanel({
       timeRange,
       selectedCategory,
       severity,
+      qualityStatus,
       selectedSource,
       entityType,
       debouncedSearch,
@@ -365,6 +374,11 @@ export function BehavioralActivityPanel({
     setPage(1);
   }
 
+  function handleQualityToggle(status: BehavioralDataQualityStatus) {
+    setQualityStatus((prev) => (prev === status ? "" : status));
+    setPage(1);
+  }
+
   function handleTimeRangeChange(next: TimeRangeState) {
     setTimeRange(next);
     setPage(1);
@@ -373,6 +387,7 @@ export function BehavioralActivityPanel({
   function handleClearFilters() {
     setSelectedCategory("");
     setSeverity("");
+    setQualityStatus("");
     setSelectedSource("");
     setEntityType("");
     setSearchInput("");
@@ -381,12 +396,16 @@ export function BehavioralActivityPanel({
   }
 
   const hasActiveFilters = Boolean(
-    selectedCategory || severity || selectedSource || entityType || debouncedSearch
+    selectedCategory || severity || qualityStatus || selectedSource || entityType || debouncedSearch
   );
   const activities = data?.activities ?? [];
   const total = data?.total ?? 0;
   const byCategory = data?.summaries?.by_category;
   const bySeverity = data?.summaries?.by_severity;
+  const qualityItems = useMemo(
+    () => buildQualityDistributionItems(data?.summaries?.by_quality),
+    [data?.summaries?.by_quality]
+  );
   const bucketMinutes = data?.timeline_bucket_minutes ?? 60;
 
   const chartData = useMemo(() => {
@@ -528,6 +547,56 @@ export function BehavioralActivityPanel({
           );
         })}
       </div>
+
+      {/* Data Quality Summary Strip */}
+      <section aria-label="Data Quality Summary" className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Data Quality Summary
+          </h3>
+          {!data?.summaries?.by_quality && (
+            <span className="text-[11px] text-slate-500">
+              Quality distribution unavailable
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2">
+          {qualityItems.map((item) => {
+            const active = qualityStatus === item.status;
+            return (
+              <button
+                key={item.status}
+                type="button"
+                onClick={() => handleQualityToggle(item.status as BehavioralDataQualityStatus)}
+                aria-pressed={active}
+                aria-label={`${item.label}: ${item.count} (${item.percentage}%)`}
+                title={item.description}
+                className={`text-left rounded-lg border px-2.5 py-2 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                  active
+                    ? "bg-indigo-500/10 border-indigo-500/60 ring-1 ring-indigo-500/40"
+                    : "bg-slate-900/60 border-slate-800 hover:border-slate-700"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span
+                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border truncate ${item.badgeClass}`}
+                  >
+                    {item.label}
+                  </span>
+                </div>
+                <div className="mt-1.5 flex items-baseline justify-between gap-1">
+                  <span className="text-base font-semibold text-slate-100 tabular-nums">
+                    {item.count}
+                  </span>
+                  <span className="text-[11px] text-slate-400 tabular-nums">
+                    {item.percentage}%
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
 
       {/* Visualizations: Activity Trend + Category & Severity Distributions */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -702,6 +771,26 @@ export function BehavioralActivityPanel({
             <option value="process">Process</option>
             <option value="file">File</option>
             <option value="application">Application</option>
+          </select>
+
+          <select
+            aria-label="Filter by data quality"
+            value={qualityStatus}
+            onChange={(e) => {
+              setQualityStatus(e.target.value as BehavioralDataQualityStatus | "");
+              setPage(1);
+            }}
+            className="px-3 py-2 text-sm bg-slate-900 border border-slate-700 rounded-lg text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          >
+            <option value="">All quality statuses</option>
+            {CANONICAL_QUALITY_STATUSES.map((status) => {
+              const pres = resolveQualityStatusPresentation(status);
+              return (
+                <option key={status} value={status}>
+                  {pres.label}
+                </option>
+              );
+            })}
           </select>
 
           {hasActiveFilters && (
@@ -1011,6 +1100,136 @@ export function BehavioralActivityPanel({
                               ))}
                             </div>
                           )}
+                        </div>
+
+                        {/* Coverage Diagnostics */}
+                        <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                            Coverage Diagnostics
+                          </div>
+                          {detail.data_quality.coverage_diagnostics ? (() => {
+                            const diag = detail.data_quality.coverage_diagnostics;
+                            const missingDims = diag.missing_dimensions ?? [];
+                            const reasonCodes = diag.reason_codes ?? [];
+                            return (
+                              <div className="space-y-2">
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                                  <div>
+                                    <div className="text-[11px] text-slate-500">Coverage Status</div>
+                                    <div className="text-slate-200 font-mono text-[11px]">
+                                      {diag.coverage_status ?? "—"}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[11px] text-slate-500">Events Matched</div>
+                                    <div className="text-slate-200 tabular-nums">
+                                      {diag.events_matched ?? "—"}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[11px] text-slate-500">Buckets Written</div>
+                                    <div className="text-slate-200 tabular-nums">
+                                      {diag.buckets_written ?? "—"}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div>
+                                  <div className="text-[11px] text-slate-500 mb-1">Missing Dimensions</div>
+                                  {missingDims.length > 0 ? (
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {missingDims.map((dim) => (
+                                        <span
+                                          key={dim}
+                                          className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-[#0D1117] text-[#E2E8F0] border border-[#28313D]"
+                                        >
+                                          {dim}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <div className="text-xs text-slate-400">None</div>
+                                  )}
+                                </div>
+                                <div>
+                                  <div className="text-[11px] text-slate-500 mb-1">Diagnostic Reasons</div>
+                                  {reasonCodes.length > 0 ? (
+                                    <ul className="space-y-1">
+                                      {reasonCodes.map((code) => {
+                                        const pres = resolveCoverageReasonPresentation(code);
+                                        return (
+                                          <li key={code} className="text-xs text-slate-300">
+                                            {pres.description ? (
+                                              <span>
+                                                {pres.description}{" "}
+                                                <span className="font-mono text-[11px] text-slate-500">
+                                                  ({pres.code})
+                                                </span>
+                                              </span>
+                                            ) : (
+                                              <span className="font-mono text-[11px] text-slate-400">
+                                                {pres.code}
+                                              </span>
+                                            )}
+                                          </li>
+                                        );
+                                      })}
+                                    </ul>
+                                  ) : (
+                                    <div className="text-xs text-slate-400">
+                                      No additional diagnostic reasons
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })() : (
+                            <div className="text-xs text-slate-500">
+                              Coverage diagnostics not supplied by this API response.
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Remediation Eligibility */}
+                        <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                            Remediation Eligibility
+                          </div>
+                          {(() => {
+                            const rem = resolveRemediationPresentation(
+                              detail.data_quality.remediation_eligibility
+                            );
+                            if (!rem) {
+                              return (
+                                <div className="text-xs text-slate-500">
+                                  Remediation eligibility not supplied by this API response.
+                                </div>
+                              );
+                            }
+                            return (
+                              <div className="space-y-1.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span
+                                    className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium border ${rem.badgeClass}`}
+                                  >
+                                    {rem.label}
+                                  </span>
+                                  {rem.reasonCode && (
+                                    <span className="text-[11px] font-mono text-slate-500">
+                                      {rem.reasonCode}
+                                    </span>
+                                  )}
+                                </div>
+                                {rem.reasonText && (
+                                  <p className="text-xs text-slate-300">{rem.reasonText}</p>
+                                )}
+                                {!rem.automatedActionAvailable && (
+                                  <p className="text-[11px] text-slate-400">
+                                    No automated action is available.
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </>
                     )}

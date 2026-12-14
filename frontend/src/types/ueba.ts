@@ -429,7 +429,30 @@ export type BehavioralDataQualityStatus =
   | "missing_window"
   | "invalid_provenance"
   | "unknown"
+  | "unavailable"
   | (string & {});
+
+export type BehavioralRemediationStatus =
+  | "eligible_retry"
+  | "requires_full_reaggregation"
+  | "not_needed"
+  | "not_applicable"
+  | "unknown"
+  | (string & {});
+
+export interface BehavioralCoverageDiagnostics {
+  coverage_status?: string | null;
+  reason_codes?: string[] | null;
+  events_matched?: number | null;
+  buckets_written?: number | null;
+  missing_dimensions?: string[] | null;
+}
+
+export interface BehavioralRemediationEligibility {
+  status: BehavioralRemediationStatus;
+  reason_code?: string | null;
+  automated_action_available?: boolean | null;
+}
 
 export interface BehavioralActivityDataQuality {
   status: BehavioralDataQualityStatus;
@@ -440,6 +463,8 @@ export interface BehavioralActivityDataQuality {
   coverage_status?: string | null;
   metadata_valid?: boolean | null;
   window_valid?: boolean | null;
+  coverage_diagnostics?: BehavioralCoverageDiagnostics | null;
+  remediation_eligibility?: BehavioralRemediationEligibility | null;
 }
 
 export interface BehavioralActivityItem {
@@ -466,6 +491,21 @@ export interface BehavioralActivityItem {
   detected_at: string;
 }
 
+export type BehavioralQualitySummary = Partial<
+  Record<
+    | "verified_complete"
+    | "complete_by_origin"
+    | "partial"
+    | "legacy_unverified"
+    | "missing_window"
+    | "invalid_provenance"
+    | "unknown"
+    | "unavailable",
+    number
+  >
+> &
+  Record<string, number>;
+
 export interface BehavioralActivitySummary {
   total_matching: number;
   by_category: Record<
@@ -476,6 +516,7 @@ export interface BehavioralActivitySummary {
     }
   >;
   by_severity: Record<Severity, number>;
+  by_quality?: BehavioralQualitySummary | null;
 }
 
 export interface BehavioralActivityTimelinePoint {
@@ -554,6 +595,7 @@ export interface BehavioralActivityQueryParams {
   start_time?: string;
   end_time?: string;
   bucket_minutes?: number;
+  quality_status?: BehavioralDataQualityStatus;
   limit?: number;
   offset?: number;
 }

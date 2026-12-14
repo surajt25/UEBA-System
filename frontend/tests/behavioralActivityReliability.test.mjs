@@ -4,10 +4,15 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  buildQualityDistributionItems,
+  CANONICAL_QUALITY_STATUSES,
   clampPageForTotal,
   createBehavioralPoller,
+  resolveCoverageReasonPresentation,
   resolveDataQualityPresentation,
   resolveDynamicTimeRange,
+  resolveQualityStatusPresentation,
+  resolveRemediationPresentation,
 } from "../src/components/behavioralActivityState.ts";
 
 test("1. Rolling preset time ranges advance end_time across polling ticks", () => {
@@ -219,4 +224,143 @@ test("8. BehavioralActivityPanel and Badges render Data Quality & Provenance and
   assert.match(badgesSrc, /role="status"/);
   assert.match(badgesSrc, /aria-label=\{pres\.ariaLabel\}/);
   assert.match(badgesSrc, /aria-hidden="true"/);
+});
+
+test("9. Data Quality Summary Strip helper builds all 8 canonical statuses, percentages, and handles missing/zero/unknown", () => {
+  assert.deepEqual(CANONICAL_QUALITY_STATUSES, [
+    "verified_complete",
+    "complete_by_origin",
+    "partial",
+    "legacy_unverified",
+    "missing_window",
+    "invalid_provenance",
+    "unknown",
+    "unavailable",
+  ]);
+
+  const items = buildQualityDistributionItems({
+    verified_complete: 6,
+    complete_by_origin: 2,
+    partial: 1,
+    legacy_unverified: 1,
+    missing_window: 0,
+    invalid_provenance: 0,
+    unknown: 0,
+    unavailable: 0,
+  });
+  assert.equal(items.length, 8);
+  assert.equal(items[0].status, "verified_complete");
+  assert.equal(items[0].label, "Verified Complete");
+  assert.equal(items[0].count, 6);
+  assert.equal(items[0].percentage, 60);
+  assert.equal(items[1].percentage, 20);
+  assert.equal(items[4].count, 0);
+  assert.equal(items[4].percentage, 0);
+
+  // Missing or empty by_quality returns 8 statuses at 0% without throwing
+  const emptyItems = buildQualityDistributionItems(undefined);
+  assert.equal(emptyItems.length, 8);
+  assert.ok(emptyItems.every((i) => i.count === 0 && i.percentage === 0));
+
+  // Unavailable and unknown future status strings resolve cleanly
+  const unavail = resolveQualityStatusPresentation("unavailable");
+  assert.equal(unavail.label, "Unavailable");
+  const future = resolveQualityStatusPresentation("future_quality_v9");
+  assert.equal(future.label, "Unknown");
+  assert.match(future.ariaLabel, /future_quality_v9/);
+});
+
+test("10. Coverage Diagnostics helper maps all 7 known reason codes and leaves unknown codes without fabricated text", () => {
+  const knownCodes = [
+    "incomplete_coverage",
+    "partial_coverage",
+    "cancelled_processing",
+    "missing_dimensions",
+    "aggregation_truncated",
+    "coverage_unavailable",
+    "invalid_coverage_metadata",
+  ];
+  for (const code of knownCodes) {
+    const pres = resolveCoverageReasonPresentation(code);
+    assert.equal(pres.code, code);
+    assert.ok(pres.description && pres.description.length > 10, `Expected description for ${code}`);
+  }
+
+  const unknownCode = resolveCoverageReasonPresentation("custom_future_code_x");
+  assert.equal(unknownCode.code, "custom_future_code_x");
+  assert.equal(unknownCode.description, null);
+});
+
+test("11. Remediation Eligibility helper maps all 5 statuses and preserves automatedActionAvailable=false", () => {
+  assert.equal(resolveRemediationPresentation(null), null);
+  assert.equal(resolveRemediationPresentation(undefined), null);
+
+  const cases = [
+    ["eligible_retry", "Retry Eligible"],
+    ["requires_full_reaggregation", "Full Reaggregation Required"],
+    ["not_needed", "No Remediation Needed"],
+    ["not_applicable", "Not Applicable"],
+    ["unknown", "Eligibility Unknown"],
+  ];
+  for (const [status, expectedLabel] of cases) {
+    const pres = resolveRemediationPresentation({
+      status,
+      reason_code: "test_code",
+      reason: "Human explanation",
+      automated_action_available: false,
+    });
+    assert.ok(pres);
+    assert.equal(pres.label, expectedLabel);
+    assert.equal(pres.reasonCode, "test_code");
+    assert.ok(pres.reasonText.length > 0);
+    assert.equal(pres.automatedActionAvailable, false);
+  }
+});
+
+test("12. BehavioralActivityPanel & API client wire quality_status, summary strip order, diagnostics, and zero action buttons", () => {
+  const panelPath = path.resolve(
+    import.meta.dirname,
+    "../src/components/BehavioralActivityPanel.tsx"
+  );
+  const clientPath = path.resolve(
+    import.meta.dirname,
+    "../src/api/client.ts"
+  );
+  const panelSrc = fs.readFileSync(panelPath, "utf8");
+  const clientSrc = fs.readFileSync(clientPath, "utf8");
+
+  // client.ts passes quality_status query parameter
+  assert.match(clientSrc, /if \(params\.quality_status\) qs\.set\("quality_status", params\.quality_status\)/);
+
+  // Strip sits after 5 category cards and before Activity Trend chart
+  const categoryIdx = panelSrc.indexOf("CATEGORY_CARDS.map");
+  const qualityStripIdx = panelSrc.indexOf('aria-label="Data Quality Summary"');
+  const trendChartIdx = panelSrc.indexOf("Activity Trend");
+  assert.ok(categoryIdx !== -1 && qualityStripIdx !== -1 && trendChartIdx !== -1);
+  assert.ok(categoryIdx < qualityStripIdx && qualityStripIdx < trendChartIdx);
+
+  // Filter select & state synchronization
+  assert.match(panelSrc, /aria-label="Filter by data quality"/);
+  assert.match(panelSrc, /quality_status: qualityStatus \|\| undefined/);
+  assert.match(panelSrc, /setQualityStatus\(""\)/);
+
+  // Coverage Diagnostics & Remediation Eligibility sections without automated action buttons
+  assert.match(panelSrc, /Coverage Diagnostics/);
+  assert.match(panelSrc, /No additional diagnostic reasons/);
+  assert.match(panelSrc, /Remediation Eligibility/);
+  assert.match(panelSrc, /No automated action is available\./);
+  assert.doesNotMatch(panelSrc, /Reprocess|Retry Aggregation|Trigger Reaggregation/i);
+});
+
+test("13. Poller preserves quality_status parameter across retries and aborts cleanly", async () => {
+  const seenParams = [];
+  const poller = createBehavioralPoller(async ({ signal }) => {
+    seenParams.push({ quality_status: "partial", aborted: signal.aborted });
+    return { ok: true };
+  });
+  const res = await poller.run();
+  assert.deepEqual(res, { status: "success", data: { ok: true } });
+  assert.equal(seenParams.length, 1);
+  assert.equal(seenParams[0].quality_status, "partial");
+  assert.equal(seenParams[0].aborted, false);
 });

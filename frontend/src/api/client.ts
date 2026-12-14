@@ -278,6 +278,7 @@ export const uebaApi = {
     if (params.start_time) qs.set("start_time", params.start_time);
     if (params.end_time) qs.set("end_time", params.end_time);
     if (params.bucket_minutes !== undefined) qs.set("bucket_minutes", String(params.bucket_minutes));
+    if (params.quality_status) qs.set("quality_status", params.quality_status);
     if (params.limit !== undefined) qs.set("limit", String(params.limit));
     if (params.offset !== undefined) qs.set("offset", String(params.offset));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";

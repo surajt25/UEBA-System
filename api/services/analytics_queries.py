@@ -26,6 +26,7 @@ from entities.identity_vault import IdentityVault
 from extraction.source_registry import get_all_sources
 from features.feature_aggregator import FeatureAggregator
 from normalization.ecs_mapper import normalize_ip
+from storage.checkpoint_manager import CheckpointManager
 
 
 def _parse_utc_bound(raw: Optional[str], field_name: str) -> Optional[datetime]:
@@ -57,7 +58,18 @@ def _normalize_time_bounds(
 
 _ALLOWED_DATA_QUALITY_ORIGINS = frozenset({"events", "es_aggregation"})
 _ALLOWED_COMP_STATUSES = frozenset({"complete", "truncated", "unknown", "incomplete"})
-_ALLOWED_COV_STATUSES = frozenset({"completed", "empty_verified", "partial", "incomplete"})
+_ALLOWED_COV_STATUSES = frozenset({"completed", "empty_verified", "partial", "incomplete", "cancelled"})
+_ALLOWED_QUALITY_STATUSES = frozenset({
+    "verified_complete",
+    "complete_by_origin",
+    "partial",
+    "legacy_unverified",
+    "missing_window",
+    "invalid_provenance",
+    "unknown",
+    "unavailable",
+})
+_SAN_FIELD_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,64}$")
 
 
 def _parse_utc_datetime_optional(raw: Any) -> Optional[datetime]:
@@ -122,11 +134,22 @@ def _evaluate_activity_data_quality(
         if win_minutes <= 0 or abs(actual_sec - (win_minutes * 60)) > 1.0:
             issues.append("inconsistent_interval")
 
-    # 2. Evaluate overlapping analysis_coverage rows
+    # 2. Evaluate overlapping analysis_coverage rows & sanitized coverage diagnostics
     has_invalid_cov = False
+    invalid_cov_meta = False
     cov_statuses: set[str] = set()
+    events_matched_total = 0
+    buckets_written_total = 0
+    missing_dims: set[str] = set()
+    reason_codes: list[str] = []
+
+    def _add_reason(code: str) -> None:
+        if code not in reason_codes:
+            reason_codes.append(code)
+
     if not coverage_available:
         coverage_status = "coverage_unavailable"
+        _add_reason("coverage_unavailable")
     elif not coverage_rows:
         coverage_status = "unobserved"
     else:
@@ -138,17 +161,53 @@ def _evaluate_activity_data_quality(
                 has_invalid_cov = True
             else:
                 cov_statuses.add(cst)
+            raw_ev = crow.get("events_matched")
+            raw_bk = crow.get("buckets_written")
+            if isinstance(raw_ev, int) and not isinstance(raw_ev, bool) and raw_ev >= 0:
+                events_matched_total += raw_ev
+            if isinstance(raw_bk, int) and not isinstance(raw_bk, bool) and raw_bk >= 0:
+                buckets_written_total += raw_bk
+
+            raw_mf = crow.get("missing_fields_json")
+            if raw_mf is not None and raw_mf != "":
+                try:
+                    parsed_mf = json.loads(raw_mf) if isinstance(raw_mf, str) else raw_mf
+                    if not isinstance(parsed_mf, list):
+                        invalid_cov_meta = True
+                    else:
+                        for mf in parsed_mf:
+                            if isinstance(mf, str) and _SAN_FIELD_RE.fullmatch(mf.strip()):
+                                missing_dims.add(mf.strip())
+                            elif mf is not None:
+                                invalid_cov_meta = True
+                except Exception:
+                    invalid_cov_meta = True
+
         if "incomplete" in cov_statuses:
             coverage_status = "incomplete"
             issues.append("incomplete_coverage")
+            _add_reason("incomplete_coverage")
         elif "partial" in cov_statuses:
             coverage_status = "partial"
             issues.append("partial_coverage")
+            _add_reason("partial_coverage")
+        elif "cancelled" in cov_statuses:
+            coverage_status = "incomplete"
+            issues.append("incomplete_coverage")
+            _add_reason("cancelled_processing")
         elif has_invalid_cov:
             coverage_status = "invalid_coverage"
             issues.append("invalid_coverage")
+            _add_reason("invalid_coverage_metadata")
         else:
             coverage_status = "available"
+
+        if "cancelled" in cov_statuses:
+            _add_reason("cancelled_processing")
+        if missing_dims:
+            _add_reason("missing_dimensions")
+        if invalid_cov_meta:
+            _add_reason("invalid_coverage_metadata")
 
     # 3. Evaluate window provenance & completeness metadata
     origin = "unknown"
@@ -292,6 +351,99 @@ def _evaluate_activity_data_quality(
         if iss not in dedup_issues:
             dedup_issues.append(iss)
 
+    agg_truncated = bool(
+        win_overall in {"truncated", "incomplete"}
+        or slice_partial
+        or dim_issues
+        or bc_status in {"truncated", "incomplete", "partial"}
+    )
+    if agg_truncated:
+        _add_reason("aggregation_truncated")
+
+    # Conservative planner-aligned remediation eligibility (strictly read-only)
+    planner_would_retry = False
+    planner_skips_completed = False
+    if window_valid and coverage_available and coverage_rows and ws_dt is not None and we_dt is not None:
+        by_pipeline: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for crow in coverage_rows:
+            pkey = (
+                str(crow.get("feature_version") or "v1"),
+                str(crow.get("detector_id") or "default"),
+            )
+            by_pipeline.setdefault(pkey, []).append(crow)
+
+        for prows in by_pipeline.values():
+            cov_intervals: list[tuple[datetime, datetime]] = []
+            inc_intervals: list[tuple[datetime, datetime]] = []
+            for cr in prows:
+                cs = _parse_utc_datetime_optional(cr.get("slice_start"))
+                ce = _parse_utc_datetime_optional(cr.get("slice_end"))
+                cst = str(cr.get("status") or "").strip().lower()
+                if cs is None or ce is None or cs >= ce:
+                    continue
+                if cst in CheckpointManager.COVERED_SLICE_STATUSES:
+                    cov_intervals.append((cs, ce))
+                elif cst in _ALLOWED_COV_STATUSES:
+                    inc_intervals.append((cs, ce))
+            merged_cov = CheckpointManager._merge_intervals(cov_intervals)
+            merged_inc = CheckpointManager._merge_intervals(inc_intervals)
+            is_covered = any(cs <= ws_dt and ce >= we_dt for cs, ce in merged_cov)
+            overlaps_inc = any(ws_dt < ie and we_dt > inc_s for inc_s, ie in merged_inc)
+            if is_covered:
+                planner_skips_completed = True
+            elif overlaps_inc:
+                planner_would_retry = True
+
+    if status == "invalid_provenance":
+        rem_elig = {
+            "status": "not_applicable",
+            "reason_code": "invalid_provenance",
+            "automated_action_available": False,
+        }
+    elif status == "missing_window":
+        rem_elig = {
+            "status": "unknown",
+            "reason_code": "missing_window",
+            "automated_action_available": False,
+        }
+    elif status == "legacy_unverified" and not planner_would_retry:
+        rem_elig = {
+            "status": "unknown",
+            "reason_code": "legacy_unverified",
+            "automated_action_available": False,
+        }
+    elif status in {"verified_complete", "complete_by_origin"}:
+        rem_elig = {
+            "status": "not_needed",
+            "reason_code": status,
+            "automated_action_available": False,
+        }
+    elif status == "partial" or (status == "legacy_unverified" and planner_would_retry):
+        if planner_would_retry:
+            rem_elig = {
+                "status": "eligible_retry",
+                "reason_code": "retry_incomplete",
+                "automated_action_available": False,
+            }
+        elif planner_skips_completed and agg_truncated:
+            rem_elig = {
+                "status": "requires_full_reaggregation",
+                "reason_code": "aggregation_truncated_covered_slice",
+                "automated_action_available": False,
+            }
+        else:
+            rem_elig = {
+                "status": "unknown",
+                "reason_code": coverage_status if coverage_status != "available" else "unknown_remediation_state",
+                "automated_action_available": False,
+            }
+    else:
+        rem_elig = {
+            "status": "unknown",
+            "reason_code": "unknown_provenance",
+            "automated_action_available": False,
+        }
+
     return {
         "status": status,
         "origin": origin,
@@ -301,6 +453,14 @@ def _evaluate_activity_data_quality(
         "coverage_status": coverage_status,
         "metadata_valid": metadata_valid,
         "window_valid": window_valid,
+        "coverage_diagnostics": {
+            "coverage_status": coverage_status,
+            "reason_codes": reason_codes,
+            "events_matched": events_matched_total,
+            "buckets_written": buckets_written_total,
+            "missing_dimensions": sorted(missing_dims),
+        },
+        "remediation_eligibility": rem_elig,
     }
 
 
@@ -1717,6 +1877,16 @@ class AnalyticsQueryService:
                 "low": 0,
                 "informational": 0,
             },
+            "by_quality": {
+                "verified_complete": 0,
+                "complete_by_origin": 0,
+                "partial": 0,
+                "legacy_unverified": 0,
+                "missing_window": 0,
+                "invalid_provenance": 0,
+                "unknown": 0,
+                "unavailable": 0,
+            },
         }
 
     _VALID_BUCKET_MINUTES = frozenset({15, 60, 360, 1440})
@@ -1753,8 +1923,13 @@ class AnalyticsQueryService:
         if self.checkpoint_db_path is None or not self.checkpoint_db_path.exists():
             return False, {}
 
+        seen_targets: set[tuple[str, str, str]] = set()
         parsed_targets: list[tuple[str, str, str, datetime, datetime]] = []
         for sid, ws, we in windows_needed:
+            key_t = (sid, ws, we)
+            if key_t in seen_targets:
+                continue
+            seen_targets.add(key_t)
             ws_dt = _parse_utc_datetime_optional(ws)
             we_dt = _parse_utc_datetime_optional(we)
             if sid and ws_dt is not None and we_dt is not None and ws_dt < we_dt:
@@ -1772,7 +1947,9 @@ class AnalyticsQueryService:
             ph_s = ",".join("?" for _ in sources)
             cov_rows = cp_conn.execute(
                 f"""
-                SELECT source_id, slice_start, slice_end, status
+                SELECT source_id, feature_version, detector_id,
+                       slice_start, slice_end, status,
+                       events_matched, buckets_written, missing_fields_json
                 FROM analysis_coverage
                 WHERE source_id IN ({ph_s})
                   AND REPLACE(slice_start, 'Z', '+00:00') < ?
@@ -1785,9 +1962,14 @@ class AnalyticsQueryService:
         for cr in cov_rows:
             row_dict = {
                 "source_id": str(cr["source_id"]),
+                "feature_version": cr["feature_version"],
+                "detector_id": cr["detector_id"],
                 "slice_start": cr["slice_start"],
                 "slice_end": cr["slice_end"],
                 "status": cr["status"],
+                "events_matched": cr["events_matched"],
+                "buckets_written": cr["buckets_written"],
+                "missing_fields_json": cr["missing_fields_json"],
                 "_start_dt": _parse_utc_datetime_optional(cr["slice_start"]),
                 "_end_dt": _parse_utc_datetime_optional(cr["slice_end"]),
             }
@@ -1801,15 +1983,25 @@ class AnalyticsQueryService:
                 ce = cr["_end_dt"]
                 if cs is None or ce is None or cs >= ce:
                     matched.append({
+                        "feature_version": cr["feature_version"],
+                        "detector_id": cr["detector_id"],
                         "slice_start": cr["slice_start"],
                         "slice_end": cr["slice_end"],
                         "status": cr["status"],
+                        "events_matched": cr["events_matched"],
+                        "buckets_written": cr["buckets_written"],
+                        "missing_fields_json": cr["missing_fields_json"],
                     })
                 elif cs < we_dt and ce > ws_dt:
                     matched.append({
+                        "feature_version": cr["feature_version"],
+                        "detector_id": cr["detector_id"],
                         "slice_start": cr["slice_start"],
                         "slice_end": cr["slice_end"],
                         "status": cr["status"],
+                        "events_matched": cr["events_matched"],
+                        "buckets_written": cr["buckets_written"],
+                        "missing_fields_json": cr["missing_fields_json"],
                     })
             coverage_by_key[(sid, ws, we)] = matched
 
@@ -1830,6 +2022,7 @@ class AnalyticsQueryService:
         start_time: Optional[str] = None,
         end_time: Optional[str] = None,
         bucket_minutes: Optional[int] = None,
+        quality_status: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
         include_labels: bool = False,
@@ -1839,6 +2032,11 @@ class AnalyticsQueryService:
             raise ValueError("limit must be between 1 and 200.")
         if offset < 0 or offset > 10000:
             raise ValueError("offset must be between 0 and 10000.")
+        norm_quality_filter: Optional[str] = None
+        if quality_status is not None and str(quality_status).strip():
+            norm_quality_filter = str(quality_status).strip().lower()
+            if norm_quality_filter not in _ALLOWED_QUALITY_STATUSES:
+                raise ValueError(f"Invalid quality_status: {quality_status}")
         resolved_bucket_minutes = self._resolve_behavioral_bucket_minutes(
             start_time, end_time, bucket_minutes
         )
@@ -1908,52 +2106,22 @@ class AnalyticsQueryService:
                 tuple(params),
             ).fetchall()
 
-            bucket_sec = resolved_bucket_minutes * 60
-            timeline_rows = conn.execute(
+            all_meta_rows = conn.execute(
                 f"""
-                SELECT (CAST(strftime('%s', REPLACE(window_start, 'Z', '+00:00')) AS INTEGER) / ?) * ? AS bucket_epoch,
-                       severity,
-                       COUNT(*) AS cnt
-                FROM anomalies
-                {where_sql}
-                GROUP BY bucket_epoch, severity
-                ORDER BY bucket_epoch ASC
-                """,
-                (bucket_sec, bucket_sec, *params),
-            ).fetchall()
-
-            total = 0
-            for srow in sum_rows:
-                cnt = int(srow["cnt"])
-                total += cnt
-                cat_id = ANOMALY_TYPE_TO_CATEGORY.get(str(srow["anomaly_type"]))
-                if cat_id and cat_id in summaries["by_category"]:
-                    summaries["by_category"][cat_id]["count"] += cnt
-                sev_k = str(srow["severity"] or "").strip().lower()
-                if sev_k in summaries["by_severity"]:
-                    summaries["by_severity"][sev_k] += cnt
-            summaries["total_matching"] = total
-
-            page_rows = conn.execute(
-                f"""
-                SELECT anomaly_id, detector_type, anomaly_type, source_id,
-                       entity_type, entity_key_hash, window_start, window_end,
-                       severity, score, confidence, reason,
-                       feature_deviations_json, baseline_comparison_json,
-                       detected_at
+                SELECT anomaly_id, anomaly_type, source_id, entity_type, entity_key_hash,
+                       window_start, window_end, severity, baseline_comparison_json
                 FROM anomalies
                 {where_sql}
                 ORDER BY REPLACE(window_start, 'Z', '+00:00') DESC,
                          REPLACE(detected_at, 'Z', '+00:00') DESC,
                          anomaly_id ASC
-                LIMIT ? OFFSET ?
                 """,
-                (*params, limit, offset),
+                tuple(params),
             ).fetchall()
 
             comp_by_win: dict[tuple[str, str, str, str], dict[str, Any]] = {}
             win_rows_by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-            if page_rows and self._table_exists(conn, "entity_behavioral_windows"):
+            if all_meta_rows and self._table_exists(conn, "entity_behavioral_windows"):
                 win_cols = {
                     c[1]
                     for c in conn.execute("PRAGMA table_info(entity_behavioral_windows)").fetchall()
@@ -1963,20 +2131,17 @@ class AnalyticsQueryService:
                     extra_wcols += ", agg_distinct_counts_json"
                 if "aggregation_origin" in win_cols:
                     extra_wcols += ", aggregation_origin"
-                page_hashes = sorted({str(r["entity_key_hash"]) for r in page_rows})
-                page_starts = sorted({str(r["window_start"]) for r in page_rows})
-                ph_h = ",".join("?" for _ in page_hashes)
-                ph_s = ",".join("?" for _ in page_starts)
+                meta_sources = sorted({str(r["source_id"]) for r in all_meta_rows})
+                ph_ms = ",".join("?" for _ in meta_sources)
                 wrows = conn.execute(
                     f"""
                     SELECT source_id, entity_type, entity_key_hash,
                            window_minutes, window_start, window_end{extra_wcols}
                     FROM entity_behavioral_windows
                     WHERE window_minutes = 15
-                      AND entity_key_hash IN ({ph_h})
-                      AND window_start IN ({ph_s})
+                      AND source_id IN ({ph_ms})
                     """,
-                    tuple(page_hashes) + tuple(page_starts),
+                    tuple(meta_sources),
                 ).fetchall()
                 for wr in wrows:
                     wdict = dict(wr)
@@ -1996,9 +2161,164 @@ class AnalyticsQueryService:
                         if comp is not None:
                             comp_by_win[wkey] = comp
 
-        coverage_available, coverage_by_key = self._load_behavioral_coverage_rows(
-            [(str(r["source_id"]), str(r["window_start"]), str(r["window_end"])) for r in page_rows]
-        )
+            coverage_available, coverage_by_key = self._load_behavioral_coverage_rows(
+                [(str(r["source_id"]), str(r["window_start"]), str(r["window_end"])) for r in all_meta_rows]
+            )
+
+            dq_by_id: dict[str, dict[str, Any]] = {}
+            filtered_meta_rows: list[Any] = []
+            for mr in all_meta_rows:
+                raw_bc_m = mr["baseline_comparison_json"]
+                try:
+                    bc_m = json.loads(raw_bc_m) if raw_bc_m else {}
+                except Exception:
+                    bc_m = {}
+                if not isinstance(bc_m, dict):
+                    bc_m = {}
+                etype_m = str(mr["entity_type"])
+                coarse_m = "network" if etype_m == "network_endpoint" else (
+                    "user" if etype_m in {"human_user", "service_account", "privileged_account"} else (
+                        "host" if etype_m in {"workstation", "server"} else etype_m
+                    )
+                )
+                exact_wk = (str(mr["source_id"]), etype_m, str(mr["entity_key_hash"]), str(mr["window_start"]))
+                coarse_wk = (str(mr["source_id"]), coarse_m, str(mr["entity_key_hash"]), str(mr["window_start"]))
+                matched_wr = win_rows_by_key.get(exact_wk) or win_rows_by_key.get(coarse_wk)
+                cov_k = (str(mr["source_id"]), str(mr["window_start"]), str(mr["window_end"]))
+                dq = _evaluate_activity_data_quality(
+                    anomaly_window_start=mr["window_start"],
+                    anomaly_window_end=mr["window_end"],
+                    window_row=matched_wr,
+                    baseline_comparison=bc_m,
+                    coverage_available=coverage_available,
+                    coverage_rows=coverage_by_key.get(cov_k, []),
+                )
+                aid_m = str(mr["anomaly_id"])
+                dq_by_id[aid_m] = dq
+                dq_st = str(dq.get("status") or "unavailable")
+                if dq_st in summaries["by_quality"]:
+                    summaries["by_quality"][dq_st] += 1
+                else:
+                    summaries["by_quality"]["unavailable"] += 1
+
+                if norm_quality_filter is None or dq_st == norm_quality_filter:
+                    filtered_meta_rows.append(mr)
+
+            bucket_sec = resolved_bucket_minutes * 60
+            buckets_map: dict[int, dict[str, Any]] = {}
+            if norm_quality_filter is None:
+                timeline_rows = conn.execute(
+                    f"""
+                    SELECT (CAST(strftime('%s', REPLACE(window_start, 'Z', '+00:00')) AS INTEGER) / ?) * ? AS bucket_epoch,
+                           severity,
+                           COUNT(*) AS cnt
+                    FROM anomalies
+                    {where_sql}
+                    GROUP BY bucket_epoch, severity
+                    ORDER BY bucket_epoch ASC
+                    """,
+                    (bucket_sec, bucket_sec, *params),
+                ).fetchall()
+
+                total = 0
+                for srow in sum_rows:
+                    cnt = int(srow["cnt"])
+                    total += cnt
+                    cat_id = ANOMALY_TYPE_TO_CATEGORY.get(str(srow["anomaly_type"]))
+                    if cat_id and cat_id in summaries["by_category"]:
+                        summaries["by_category"][cat_id]["count"] += cnt
+                    sev_k = str(srow["severity"] or "").strip().lower()
+                    if sev_k in summaries["by_severity"]:
+                        summaries["by_severity"][sev_k] += cnt
+                summaries["total_matching"] = total
+
+                page_rows = conn.execute(
+                    f"""
+                    SELECT anomaly_id, detector_type, anomaly_type, source_id,
+                           entity_type, entity_key_hash, window_start, window_end,
+                           severity, score, confidence, reason,
+                           feature_deviations_json, baseline_comparison_json,
+                           detected_at
+                    FROM anomalies
+                    {where_sql}
+                    ORDER BY REPLACE(window_start, 'Z', '+00:00') DESC,
+                             REPLACE(detected_at, 'Z', '+00:00') DESC,
+                             anomaly_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (*params, limit, offset),
+                ).fetchall()
+
+                for trow in timeline_rows:
+                    raw_ep = trow["bucket_epoch"]
+                    if raw_ep is None:
+                        continue
+                    ep = int(raw_ep)
+                    entry = buckets_map.get(ep)
+                    if entry is None:
+                        entry = {
+                            "bucket_start": datetime.fromtimestamp(ep, tz=timezone.utc).isoformat(),
+                            "critical": 0,
+                            "high": 0,
+                            "medium": 0,
+                            "low": 0,
+                            "informational": 0,
+                            "total": 0,
+                        }
+                        buckets_map[ep] = entry
+                    sev_t = str(trow["severity"] or "").strip().lower()
+                    cnt_t = int(trow["cnt"])
+                    if sev_t in self._VALID_SEVERITIES:
+                        entry[sev_t] += cnt_t
+                    entry["total"] += cnt_t
+            else:
+                total = len(filtered_meta_rows)
+                summaries["total_matching"] = total
+                for mr in filtered_meta_rows:
+                    cat_id = ANOMALY_TYPE_TO_CATEGORY.get(str(mr["anomaly_type"]))
+                    if cat_id and cat_id in summaries["by_category"]:
+                        summaries["by_category"][cat_id]["count"] += 1
+                    sev_k = str(mr["severity"] or "").strip().lower()
+                    if sev_k in summaries["by_severity"]:
+                        summaries["by_severity"][sev_k] += 1
+                    ws_dt_t = _parse_utc_datetime_optional(mr["window_start"])
+                    if ws_dt_t is not None:
+                        ep = (int(ws_dt_t.timestamp()) // bucket_sec) * bucket_sec
+                        entry = buckets_map.get(ep)
+                        if entry is None:
+                            entry = {
+                                "bucket_start": datetime.fromtimestamp(ep, tz=timezone.utc).isoformat(),
+                                "critical": 0,
+                                "high": 0,
+                                "medium": 0,
+                                "low": 0,
+                                "informational": 0,
+                                "total": 0,
+                            }
+                            buckets_map[ep] = entry
+                        if sev_k in self._VALID_SEVERITIES:
+                            entry[sev_k] += 1
+                        entry["total"] += 1
+
+                page_slice_ids = [str(mr["anomaly_id"]) for mr in filtered_meta_rows[offset : offset + limit]]
+                if page_slice_ids:
+                    ph_id = ",".join("?" for _ in page_slice_ids)
+                    raw_page = conn.execute(
+                        f"""
+                        SELECT anomaly_id, detector_type, anomaly_type, source_id,
+                               entity_type, entity_key_hash, window_start, window_end,
+                               severity, score, confidence, reason,
+                               feature_deviations_json, baseline_comparison_json,
+                               detected_at
+                        FROM anomalies
+                        WHERE anomaly_id IN ({ph_id})
+                        """,
+                        tuple(page_slice_ids),
+                    ).fetchall()
+                    by_pid = {str(pr["anomaly_id"]): pr for pr in raw_page}
+                    page_rows = [by_pid[pid] for pid in page_slice_ids if pid in by_pid]
+                else:
+                    page_rows = []
 
         activities: list[dict[str, Any]] = []
         for r in page_rows:
@@ -2038,41 +2358,8 @@ class AnalyticsQueryService:
                         merged_comp["rule_context"] = bc["aggregation_completeness"]
                 item["aggregation_completeness"] = merged_comp
 
-            matched_wrow = win_rows_by_key.get(exact_wkey) or win_rows_by_key.get(coarse_wkey)
-            cov_key = (str(item["source_id"]), str(item["window_start"]), str(item["window_end"]))
-            item["data_quality"] = _evaluate_activity_data_quality(
-                anomaly_window_start=item.get("window_start"),
-                anomaly_window_end=item.get("window_end"),
-                window_row=matched_wrow,
-                baseline_comparison=bc,
-                coverage_available=coverage_available,
-                coverage_rows=coverage_by_key.get(cov_key, []),
-            )
+            item["data_quality"] = dq_by_id.get(str(item["anomaly_id"]))
             activities.append(item)
-
-        buckets_map: dict[int, dict[str, Any]] = {}
-        for trow in timeline_rows:
-            raw_ep = trow["bucket_epoch"]
-            if raw_ep is None:
-                continue
-            ep = int(raw_ep)
-            entry = buckets_map.get(ep)
-            if entry is None:
-                entry = {
-                    "bucket_start": datetime.fromtimestamp(ep, tz=timezone.utc).isoformat(),
-                    "critical": 0,
-                    "high": 0,
-                    "medium": 0,
-                    "low": 0,
-                    "informational": 0,
-                    "total": 0,
-                }
-                buckets_map[ep] = entry
-            sev_t = str(trow["severity"] or "").strip().lower()
-            cnt_t = int(trow["cnt"])
-            if sev_t in self._VALID_SEVERITIES:
-                entry[sev_t] += cnt_t
-            entry["total"] += cnt_t
 
         # If both bounds are provided and total buckets <= 200, include genuine 0-count intervals
         timeline: list[dict[str, Any]] = []

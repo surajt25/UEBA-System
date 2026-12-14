@@ -2,7 +2,7 @@
 UEBA-VELOX: Versioned FastAPI v1 Routes.
 """
 
-from typing import Optional
+from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Path as ApiPath, Query, status
 
 from alerts.alert_manager import AlertManager
@@ -25,6 +25,18 @@ from extraction.source_registry import get_all_sources
 
 ENTITY_HASH_REGEX = r"^[a-f0-9]{64}$"
 ID_REGEX = r"^[A-Za-z0-9_-]{1,64}$"
+
+
+QualityStatusLiteral = Literal[
+    "verified_complete",
+    "complete_by_origin",
+    "partial",
+    "legacy_unverified",
+    "missing_window",
+    "invalid_provenance",
+    "unknown",
+    "unavailable",
+]
 
 
 def build_v1_router(
@@ -262,6 +274,7 @@ def build_v1_router(
         start_time: Optional[str] = Query(default=None, max_length=64),
         end_time: Optional[str] = Query(default=None, max_length=64),
         bucket_minutes: Optional[int] = Query(default=None, ge=15, le=1440),
+        quality_status: Optional[QualityStatusLiteral] = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0, le=10000),
         _: AuthenticatedPrincipal = Depends(require_analyst),
@@ -280,6 +293,7 @@ def build_v1_router(
                 start_time=start_time,
                 end_time=end_time,
                 bucket_minutes=bucket_minutes,
+                quality_status=quality_status,
                 limit=limit,
                 offset=offset,
                 include_labels=True,

@@ -421,6 +421,27 @@ export interface MitreAttackInfo {
   [key: string]: unknown;
 }
 
+export type BehavioralDataQualityStatus =
+  | "verified_complete"
+  | "complete_by_origin"
+  | "partial"
+  | "legacy_unverified"
+  | "missing_window"
+  | "invalid_provenance"
+  | "unknown"
+  | (string & {});
+
+export interface BehavioralActivityDataQuality {
+  status: BehavioralDataQualityStatus;
+  origin?: string | null;
+  verified?: boolean | null;
+  legacy_unverified?: boolean | null;
+  issues?: string[] | null;
+  coverage_status?: string | null;
+  metadata_valid?: boolean | null;
+  window_valid?: boolean | null;
+}
+
 export interface BehavioralActivityItem {
   anomaly_id: string;
   detector_type: string;
@@ -441,6 +462,7 @@ export interface BehavioralActivityItem {
   baseline_comparison: Record<string, unknown>;
   mitre_attack?: MitreAttackInfo | null;
   aggregation_completeness?: Record<string, unknown>;
+  data_quality?: BehavioralActivityDataQuality | null;
   detected_at: string;
 }
 

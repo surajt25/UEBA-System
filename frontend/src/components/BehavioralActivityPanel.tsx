@@ -31,7 +31,14 @@ import type {
   BehavioralActivityListResponse,
   Severity,
 } from "../types/ueba";
-import { entityDisplay, formatUtcTimestamp, SeverityBadge, shortHash, StatusBadge } from "./Badges";
+import {
+  DataQualityBadge,
+  entityDisplay,
+  formatUtcTimestamp,
+  SeverityBadge,
+  shortHash,
+  StatusBadge,
+} from "./Badges";
 import {
   defaultTimeRange,
   formatResolutionLabel,
@@ -41,6 +48,7 @@ import {
 import {
   clampPageForTotal,
   createBehavioralPoller,
+  resolveDataQualityPresentation,
   resolveDynamicTimeRange,
 } from "./behavioralActivityState";
 import {
@@ -743,7 +751,7 @@ export function BehavioralActivityPanel({
                   <th className="py-2.5 px-2.5">Category / Type</th>
                   <th className="py-2.5 px-2.5">User / Entity</th>
                   <th className="py-2.5 px-2.5 hidden lg:table-cell">IP / Host</th>
-                  <th className="py-2.5 px-2.5">Severity</th>
+                  <th className="py-2.5 px-2.5">Severity / Quality</th>
                   <th className="py-2.5 px-2.5 hidden md:table-cell">Source</th>
                   <th className="py-2.5 px-2.5 text-right">Action</th>
                 </tr>
@@ -790,7 +798,10 @@ export function BehavioralActivityPanel({
                         {isNetwork ? `IP: ${entLabel}` : isHost ? `Host: ${entLabel}` : "—"}
                       </td>
                       <td className="py-2 px-2.5 whitespace-nowrap">
-                        <SeverityBadge severity={item.severity} />
+                        <div className="flex flex-col items-start gap-1">
+                          <SeverityBadge severity={item.severity} />
+                          <DataQualityBadge dataQuality={item.data_quality} compact />
+                        </div>
                       </td>
                       <td className="py-2 px-2.5 font-mono text-[11px] text-[#929EAD] hidden md:table-cell whitespace-nowrap">
                         {item.source_id}
@@ -909,6 +920,100 @@ export function BehavioralActivityPanel({
                         </span>
                       </div>
                     </div>
+                  </Card>
+
+                  {/* Data Quality & Provenance */}
+                  <Card className="p-4 space-y-2.5" aria-label="Data Quality and Provenance">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-xs font-semibold text-[#E2E8F0]">
+                        Data Quality & Provenance
+                      </h4>
+                      <DataQualityBadge dataQuality={detail.data_quality} />
+                    </div>
+                    {!detail.data_quality ? (
+                      <p className="text-[11px] text-[#687586]">
+                        Provenance metadata was not supplied by this API response.
+                      </p>
+                    ) : (
+                      <>
+                        <p className="text-[11px] text-[#929EAD]">
+                          {resolveDataQualityPresentation(detail.data_quality).description}
+                        </p>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-[11px]">
+                          <div>
+                            <span className="text-[#687586] block">Overall Status</span>
+                            <span className="font-mono text-[#E2E8F0]">
+                              {detail.data_quality.status}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[#687586] block">Aggregation Origin</span>
+                            <span className="font-mono text-[#E2E8F0]">
+                              {detail.data_quality.origin ?? "—"}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[#687586] block">Verified</span>
+                            <span className="text-[#E2E8F0]">
+                              {detail.data_quality.verified === true
+                                ? "Yes"
+                                : detail.data_quality.verified === false
+                                ? "No"
+                                : "—"}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[#687586] block">Legacy Unverified</span>
+                            <span className="text-[#E2E8F0]">
+                              {detail.data_quality.legacy_unverified === true
+                                ? "Yes"
+                                : detail.data_quality.legacy_unverified === false
+                                ? "No"
+                                : "—"}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[#687586] block">Coverage Status</span>
+                            <span className="font-mono text-[#E2E8F0]">
+                              {detail.data_quality.coverage_status ?? "—"}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[#687586] block">Metadata / Window Valid</span>
+                            <span className="text-[#E2E8F0]">
+                              {detail.data_quality.metadata_valid === true
+                                ? "Valid"
+                                : detail.data_quality.metadata_valid === false
+                                ? "Invalid"
+                                : "—"}{" "}
+                              /{" "}
+                              {detail.data_quality.window_valid === true
+                                ? "Valid"
+                                : detail.data_quality.window_valid === false
+                                ? "Invalid"
+                                : "—"}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="pt-2 border-t border-[#28313D] text-[11px]">
+                          <span className="text-[#687586] block mb-1">Sanitized Issues</span>
+                          {!detail.data_quality.issues || detail.data_quality.issues.length === 0 ? (
+                            <span className="text-[#929EAD]">None</span>
+                          ) : (
+                            <div className="flex flex-wrap gap-1.5">
+                              {detail.data_quality.issues.map((issue) => (
+                                <span
+                                  key={issue}
+                                  className="px-1.5 py-0.5 rounded bg-[#0D1117] border border-[#28313D] font-mono text-[10px] text-[#E2E8F0]"
+                                >
+                                  {issue}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </Card>
 
                   {/* Entity Context */}

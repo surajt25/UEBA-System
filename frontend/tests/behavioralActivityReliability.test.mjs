@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   clampPageForTotal,
   createBehavioralPoller,
+  resolveDataQualityPresentation,
   resolveDynamicTimeRange,
 } from "../src/components/behavioralActivityState.ts";
 
@@ -129,4 +130,93 @@ test("5. BehavioralActivityPanel accessibility attributes and chart aria-label p
   assert.match(src, /aria-pressed=\{isSelected\}/);
   assert.match(src, /aria-label="Auto-refresh interval"/);
   assert.match(src, /aria-label="Close investigation panel"/);
+});
+
+test("6. All seven recognized data_quality statuses map to distinct labels and verified rules", () => {
+  const expected = [
+    ["verified_complete", "Verified Complete", "verified", true],
+    ["complete_by_origin", "Complete by Origin", "origin", false],
+    ["partial", "Partial Data", "partial", false],
+    ["legacy_unverified", "Legacy Unverified", "legacy", false],
+    ["missing_window", "Missing Window", "missing", false],
+    ["invalid_provenance", "Invalid Provenance", "invalid", false],
+    ["unknown", "Unknown", "unknown", false],
+  ];
+
+  for (const [status, label, tone, isVerified] of expected) {
+    const p = resolveDataQualityPresentation({
+      status,
+      origin: status === "complete_by_origin" ? "events" : "es_aggregation",
+      verified: isVerified,
+      legacy_unverified: status === "legacy_unverified",
+      issues: [],
+      coverage_status: "available",
+      metadata_valid: true,
+      window_valid: true,
+    });
+    assert.equal(p.status, status);
+    assert.equal(p.label, label);
+    assert.equal(p.tone, tone);
+    assert.equal(p.isVerified, isVerified);
+    assert.match(p.ariaLabel, new RegExp(label));
+  }
+});
+
+test("7. Backward compatibility: missing data_quality, null optional fields, and unknown future status", () => {
+  // Missing / null data_quality must never appear verified
+  for (const missing of [undefined, null]) {
+    const p = resolveDataQualityPresentation(missing);
+    assert.equal(p.status, "unavailable");
+    assert.equal(p.label, "Unavailable");
+    assert.equal(p.isVerified, false);
+    assert.match(p.description, /not supplied/i);
+  }
+
+  // Null optional fields & empty issues array
+  const pNulls = resolveDataQualityPresentation({
+    status: "partial",
+    origin: null,
+    verified: null,
+    legacy_unverified: null,
+    issues: [],
+    coverage_status: null,
+    metadata_valid: null,
+    window_valid: null,
+  });
+  assert.equal(pNulls.label, "Partial Data");
+  assert.equal(pNulls.isVerified, false);
+
+  // Unknown future status string
+  const pFuture = resolveDataQualityPresentation({
+    status: "future_replicated_v4",
+    issues: [],
+  });
+  assert.equal(pFuture.status, "future_replicated_v4");
+  assert.equal(pFuture.label, "Unknown");
+  assert.equal(pFuture.tone, "unknown");
+  assert.equal(pFuture.isVerified, false);
+  assert.match(pFuture.ariaLabel, /future_replicated_v4/);
+});
+
+test("8. BehavioralActivityPanel and Badges render Data Quality & Provenance and accessible status badges", () => {
+  const panelPath = path.resolve(
+    import.meta.dirname,
+    "../src/components/BehavioralActivityPanel.tsx"
+  );
+  const badgesPath = path.resolve(
+    import.meta.dirname,
+    "../src/components/Badges.tsx"
+  );
+  const panelSrc = fs.readFileSync(panelPath, "utf8");
+  const badgesSrc = fs.readFileSync(badgesPath, "utf8");
+
+  assert.match(panelSrc, /Data Quality & Provenance/);
+  assert.match(panelSrc, /Provenance metadata was not supplied by this API response\./);
+  assert.match(panelSrc, /Sanitized Issues/);
+  assert.match(panelSrc, /<DataQualityBadge dataQuality=\{item\.data_quality\} compact \/>/);
+  assert.match(panelSrc, /<DataQualityBadge dataQuality=\{detail\.data_quality\} \/>/);
+
+  assert.match(badgesSrc, /role="status"/);
+  assert.match(badgesSrc, /aria-label=\{pres\.ariaLabel\}/);
+  assert.match(badgesSrc, /aria-hidden="true"/);
 });

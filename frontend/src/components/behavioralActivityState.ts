@@ -1,4 +1,117 @@
 import type { TimeRangeState } from "./TimeRangeSelector.tsx";
+import type { BehavioralActivityDataQuality } from "../types/ueba.ts";
+
+export type DataQualityTone =
+  | "verified"
+  | "origin"
+  | "partial"
+  | "legacy"
+  | "missing"
+  | "invalid"
+  | "unknown"
+  | "unavailable";
+
+export interface DataQualityPresentation {
+  status: string;
+  label: string;
+  description: string;
+  tone: DataQualityTone;
+  badgeClass: string;
+  isVerified: boolean;
+  ariaLabel: string;
+}
+
+const KNOWN_QUALITY_PRESENTATIONS: Record<string, Omit<DataQualityPresentation, "status" | "ariaLabel">> = {
+  verified_complete: {
+    label: "Verified Complete",
+    description: "Matching behavioral window and explicit completeness verification passed.",
+    tone: "verified",
+    badgeClass: "bg-[#14241E] text-[#79C29F] border-[#2A4D3E]",
+    isVerified: true,
+  },
+  complete_by_origin: {
+    label: "Complete by Origin",
+    description: "Assumed complete from event-level ingestion origin, not independently verified.",
+    tone: "origin",
+    badgeClass: "bg-[#16222C] text-[#8BB4CE] border-[#2C4557]",
+    isVerified: false,
+  },
+  partial: {
+    label: "Partial Data",
+    description: "Underlying aggregation, dimension, or slice coverage is partial or truncated.",
+    tone: "partial",
+    badgeClass: "bg-[#262014] text-[#D8B56C] border-[#574724]",
+    isVerified: false,
+  },
+  legacy_unverified: {
+    label: "Legacy Unverified",
+    description: "Historical aggregation record without persisted completeness metadata.",
+    tone: "legacy",
+    badgeClass: "bg-[#241E14] text-[#C89A4B] border-[#4A3B20]",
+    isVerified: false,
+  },
+  missing_window: {
+    label: "Missing Window",
+    description: "No matching behavioral window record was found for this finding.",
+    tone: "missing",
+    badgeClass: "bg-[#1B212E] text-[#9EB2D4] border-[#333F57]",
+    isVerified: false,
+  },
+  invalid_provenance: {
+    label: "Invalid Provenance",
+    description: "Provenance metadata, time window, interval, or coverage evidence is invalid or conflicting.",
+    tone: "invalid",
+    badgeClass: "bg-[#2A181B] text-[#E59898] border-[#613135]",
+    isVerified: false,
+  },
+  unknown: {
+    label: "Unknown",
+    description: "Available provenance evidence is insufficient to verify completeness.",
+    tone: "unknown",
+    badgeClass: "bg-[#1A222C] text-[#929EAD] border-[#28313D]",
+    isVerified: false,
+  },
+};
+
+export function resolveDataQualityPresentation(
+  dataQuality?: BehavioralActivityDataQuality | null
+): DataQualityPresentation {
+  if (!dataQuality || typeof dataQuality !== "object" || !dataQuality.status) {
+    const label = "Unavailable";
+    const description = "Data quality and provenance metadata was not supplied.";
+    return {
+      status: "unavailable",
+      label,
+      description,
+      tone: "unavailable",
+      badgeClass: "bg-[#12171E] text-[#687586] border-[#232B36]",
+      isVerified: false,
+      ariaLabel: `Data quality: ${label}. ${description}`,
+    };
+  }
+
+  const rawStatus = String(dataQuality.status).trim().toLowerCase();
+  const known = KNOWN_QUALITY_PRESENTATIONS[rawStatus];
+  if (known) {
+    return {
+      status: rawStatus,
+      ...known,
+      ariaLabel: `Data quality: ${known.label}. ${known.description}`,
+    };
+  }
+
+  const fallbackLabel = "Unknown";
+  const fallbackDesc = `Unrecognized data quality status (${rawStatus}).`;
+  return {
+    status: rawStatus,
+    label: fallbackLabel,
+    description: fallbackDesc,
+    tone: "unknown",
+    badgeClass: "bg-[#1A222C] text-[#929EAD] border-[#28313D]",
+    isVerified: false,
+    ariaLabel: `Data quality: ${fallbackLabel}. ${fallbackDesc}`,
+  };
+}
 
 export type ResolvedRangeResult =
   | { valid: true; start_time?: string; end_time?: string; label: string }

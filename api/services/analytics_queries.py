@@ -55,6 +55,255 @@ def _normalize_time_bounds(
     return (s_dt.isoformat() if s_dt else None, e_dt.isoformat() if e_dt else None)
 
 
+_ALLOWED_DATA_QUALITY_ORIGINS = frozenset({"events", "es_aggregation"})
+_ALLOWED_COMP_STATUSES = frozenset({"complete", "truncated", "unknown", "incomplete"})
+_ALLOWED_COV_STATUSES = frozenset({"completed", "empty_verified", "partial", "incomplete"})
+
+
+def _parse_utc_datetime_optional(raw: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp into UTC datetime, returning None if invalid."""
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt
+
+
+def _evaluate_activity_data_quality(
+    *,
+    anomaly_window_start: Optional[str],
+    anomaly_window_end: Optional[str],
+    window_row: Optional[dict[str, Any]],
+    baseline_comparison: Any,
+    coverage_available: bool,
+    coverage_rows: Optional[list[dict[str, Any]]],
+    expected_window_minutes: int = 15,
+) -> dict[str, Any]:
+    """
+    Pure evaluator producing a sanitized `data_quality` provenance assessment
+    without executing database queries or exposing raw error/event strings.
+    """
+    issues: list[str] = []
+    bc = baseline_comparison if isinstance(baseline_comparison, dict) else {}
+
+    # 1. Validate anomaly time window and interval duration
+    ws_dt = _parse_utc_datetime_optional(anomaly_window_start)
+    we_dt = _parse_utc_datetime_optional(anomaly_window_end)
+    window_valid = ws_dt is not None and we_dt is not None and ws_dt < we_dt
+    if not window_valid:
+        issues.append("invalid_time_window")
+
+    win_minutes = expected_window_minutes
+    if window_row is not None:
+        raw_wm = window_row.get("window_minutes")
+        if raw_wm is not None:
+            try:
+                win_minutes = int(raw_wm)
+            except (TypeError, ValueError):
+                win_minutes = -1
+        row_ws = _parse_utc_datetime_optional(window_row.get("window_start"))
+        row_we = _parse_utc_datetime_optional(window_row.get("window_end"))
+        if (window_row.get("window_start") is not None or window_row.get("window_end") is not None) and (
+            row_ws is None or row_we is None or row_ws >= row_we
+        ):
+            window_valid = False
+            if "invalid_time_window" not in issues:
+                issues.append("invalid_time_window")
+
+    if window_valid:
+        actual_sec = (we_dt - ws_dt).total_seconds()
+        if win_minutes <= 0 or abs(actual_sec - (win_minutes * 60)) > 1.0:
+            issues.append("inconsistent_interval")
+
+    # 2. Evaluate overlapping analysis_coverage rows
+    has_invalid_cov = False
+    cov_statuses: set[str] = set()
+    if not coverage_available:
+        coverage_status = "coverage_unavailable"
+    elif not coverage_rows:
+        coverage_status = "unobserved"
+    else:
+        for crow in coverage_rows:
+            cst = str(crow.get("status") or "").strip().lower()
+            s_cov = _parse_utc_datetime_optional(crow.get("slice_start"))
+            e_cov = _parse_utc_datetime_optional(crow.get("slice_end"))
+            if cst not in _ALLOWED_COV_STATUSES or s_cov is None or e_cov is None or s_cov >= e_cov:
+                has_invalid_cov = True
+            else:
+                cov_statuses.add(cst)
+        if "incomplete" in cov_statuses:
+            coverage_status = "incomplete"
+            issues.append("incomplete_coverage")
+        elif "partial" in cov_statuses:
+            coverage_status = "partial"
+            issues.append("partial_coverage")
+        elif has_invalid_cov:
+            coverage_status = "invalid_coverage"
+            issues.append("invalid_coverage")
+        else:
+            coverage_status = "available"
+
+    # 3. Evaluate window provenance & completeness metadata
+    origin = "unknown"
+    metadata_valid = window_row is not None
+    legacy_unverified = False
+    win_overall: Optional[str] = None
+    slice_partial = False
+    raw_comp_present = False
+    dim_issues: list[str] = []
+
+    if window_row is None:
+        issues.append("missing_window")
+    else:
+        raw_origin = window_row.get("aggregation_origin")
+        norm_origin = str(raw_origin).strip().lower() if raw_origin is not None and str(raw_origin).strip() else "events"
+        if norm_origin not in _ALLOWED_DATA_QUALITY_ORIGINS:
+            origin = norm_origin
+            metadata_valid = False
+            issues.append("unrecognized_origin")
+        else:
+            origin = norm_origin
+
+        raw_ad = window_row.get("agg_distinct_counts_json")
+        parsed_ad: Any = {}
+        if raw_ad is not None and raw_ad != "":
+            if isinstance(raw_ad, dict):
+                parsed_ad = raw_ad
+            elif isinstance(raw_ad, str):
+                try:
+                    parsed_ad = json.loads(raw_ad)
+                except Exception:
+                    parsed_ad = None
+                    metadata_valid = False
+                    issues.append("malformed_metadata_json")
+            else:
+                parsed_ad = None
+                metadata_valid = False
+                issues.append("malformed_metadata_json")
+            if parsed_ad is not None and not isinstance(parsed_ad, dict):
+                metadata_valid = False
+                issues.append("malformed_metadata_json")
+                parsed_ad = None
+
+        if isinstance(parsed_ad, dict) and "__completeness__" in parsed_ad:
+            raw_comp_present = True
+            raw_comp = parsed_ad["__completeness__"]
+            if not isinstance(raw_comp, dict):
+                metadata_valid = False
+                issues.append("non_object_completeness_metadata")
+            else:
+                ov_raw = str(raw_comp.get("overall") or "").strip().lower()
+                if ov_raw not in _ALLOWED_COMP_STATUSES:
+                    metadata_valid = False
+                    issues.append("invalid_completeness_status")
+                else:
+                    win_overall = ov_raw
+                slice_partial = bool(raw_comp.get("slice_partial", False))
+                if slice_partial:
+                    issues.append("slice_partial")
+                if "dimensions" in raw_comp and raw_comp["dimensions"] is not None:
+                    raw_dims = raw_comp["dimensions"]
+                    if not isinstance(raw_dims, dict):
+                        metadata_valid = False
+                        issues.append("invalid_dimensions_structure")
+                    else:
+                        for d_name, d_info in raw_dims.items():
+                            if not isinstance(d_name, str) or not d_name.strip() or not isinstance(d_info, dict):
+                                metadata_valid = False
+                                if "invalid_dimensions_structure" not in issues:
+                                    issues.append("invalid_dimensions_structure")
+                                continue
+                            d_st = str(d_info.get("status") or "").strip().lower()
+                            if d_st not in _ALLOWED_COMP_STATUSES:
+                                metadata_valid = False
+                                if "invalid_dimensions_structure" not in issues:
+                                    issues.append("invalid_dimensions_structure")
+                            elif d_st != "complete":
+                                dim_issues.append(f"dimension:{d_name.strip()}:{d_st}")
+                                issues.append(f"dimension:{d_name.strip()}:{d_st}")
+        elif metadata_valid:
+            if origin == "es_aggregation":
+                legacy_unverified = True
+                issues.append("legacy_unverified")
+
+    # 4. Detector-level completeness & conflict detection
+    raw_bc_comp = bc.get("aggregation_completeness")
+    bc_status: Optional[str] = None
+    if raw_bc_comp is not None:
+        if not isinstance(raw_bc_comp, dict):
+            metadata_valid = False
+            issues.append("malformed_detector_completeness")
+        else:
+            cand_bc = str(raw_bc_comp.get("status") or raw_bc_comp.get("overall") or "").strip().lower()
+            if cand_bc:
+                bc_status = cand_bc
+
+    if window_row is not None and metadata_valid:
+        win_claims_complete = (win_overall == "complete" and not slice_partial and not dim_issues)
+        win_claims_incomplete = (win_overall in {"truncated", "incomplete"} or slice_partial or bool(dim_issues))
+        if win_claims_complete and (
+            bc_status in {"truncated", "incomplete", "partial"}
+            or coverage_status in {"partial", "incomplete"}
+        ):
+            issues.append("conflicting_provenance")
+        elif win_claims_incomplete and bc_status == "complete":
+            issues.append("conflicting_provenance")
+
+    # 5. Final machine-readable quality status classification
+    verified = False
+    if (
+        not window_valid
+        or "inconsistent_interval" in issues
+        or (window_row is not None and not metadata_valid)
+        or "malformed_detector_completeness" in issues
+        or "conflicting_provenance" in issues
+        or coverage_status == "invalid_coverage"
+    ):
+        status = "invalid_provenance"
+    elif window_row is None:
+        status = "missing_window"
+    elif (
+        coverage_status in {"partial", "incomplete"}
+        or win_overall in {"truncated", "incomplete"}
+        or slice_partial
+        or bool(dim_issues)
+        or bc_status in {"truncated", "incomplete", "partial"}
+    ):
+        status = "partial"
+    elif legacy_unverified:
+        status = "legacy_unverified"
+    elif win_overall == "complete":
+        status = "verified_complete"
+        verified = True
+    elif origin == "events" and not raw_comp_present:
+        status = "complete_by_origin"
+    else:
+        status = "unknown"
+
+    dedup_issues: list[str] = []
+    for iss in issues:
+        if iss not in dedup_issues:
+            dedup_issues.append(iss)
+
+    return {
+        "status": status,
+        "origin": origin,
+        "verified": verified,
+        "legacy_unverified": legacy_unverified,
+        "issues": dedup_issues,
+        "coverage_status": coverage_status,
+        "metadata_valid": metadata_valid,
+        "window_valid": window_valid,
+    }
+
+
 class AnalyticsQueryService:
     """Provides parameterized read queries across UEBA local SQLite stores."""
 
@@ -1493,6 +1742,79 @@ class AnalyticsQueryService:
                 return 360
         return 1440
 
+    def _load_behavioral_coverage_rows(
+        self,
+        windows_needed: list[tuple[str, str, str]],
+    ) -> tuple[bool, dict[tuple[str, str, str], list[dict[str, Any]]]]:
+        """
+        Batch-load overlapping `analysis_coverage` records from `self.checkpoint_db_path`
+        using a single parameterized SQL query (zero N+1 queries, read-only).
+        """
+        if self.checkpoint_db_path is None or not self.checkpoint_db_path.exists():
+            return False, {}
+
+        parsed_targets: list[tuple[str, str, str, datetime, datetime]] = []
+        for sid, ws, we in windows_needed:
+            ws_dt = _parse_utc_datetime_optional(ws)
+            we_dt = _parse_utc_datetime_optional(we)
+            if sid and ws_dt is not None and we_dt is not None and ws_dt < we_dt:
+                parsed_targets.append((sid, ws, we, ws_dt, we_dt))
+
+        with self._db_session(self.checkpoint_db_path) as cp_conn:
+            if not self._table_exists(cp_conn, "analysis_coverage"):
+                return False, {}
+            if not parsed_targets:
+                return True, {}
+
+            sources = sorted({t[0] for t in parsed_targets})
+            min_start = min(t[3] for t in parsed_targets).isoformat()
+            max_end = max(t[4] for t in parsed_targets).isoformat()
+            ph_s = ",".join("?" for _ in sources)
+            cov_rows = cp_conn.execute(
+                f"""
+                SELECT source_id, slice_start, slice_end, status
+                FROM analysis_coverage
+                WHERE source_id IN ({ph_s})
+                  AND REPLACE(slice_start, 'Z', '+00:00') < ?
+                  AND REPLACE(slice_end, 'Z', '+00:00') > ?
+                """,
+                (*sources, max_end, min_start),
+            ).fetchall()
+
+        rows_by_source: dict[str, list[dict[str, Any]]] = {}
+        for cr in cov_rows:
+            row_dict = {
+                "source_id": str(cr["source_id"]),
+                "slice_start": cr["slice_start"],
+                "slice_end": cr["slice_end"],
+                "status": cr["status"],
+                "_start_dt": _parse_utc_datetime_optional(cr["slice_start"]),
+                "_end_dt": _parse_utc_datetime_optional(cr["slice_end"]),
+            }
+            rows_by_source.setdefault(row_dict["source_id"], []).append(row_dict)
+
+        coverage_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for sid, ws, we, ws_dt, we_dt in parsed_targets:
+            matched: list[dict[str, Any]] = []
+            for cr in rows_by_source.get(sid, ()):
+                cs = cr["_start_dt"]
+                ce = cr["_end_dt"]
+                if cs is None or ce is None or cs >= ce:
+                    matched.append({
+                        "slice_start": cr["slice_start"],
+                        "slice_end": cr["slice_end"],
+                        "status": cr["status"],
+                    })
+                elif cs < we_dt and ce > ws_dt:
+                    matched.append({
+                        "slice_start": cr["slice_start"],
+                        "slice_end": cr["slice_end"],
+                        "status": cr["status"],
+                    })
+            coverage_by_key[(sid, ws, we)] = matched
+
+        return True, coverage_by_key
+
     def list_behavioral_activity(
         self,
         *,
@@ -1630,42 +1952,53 @@ class AnalyticsQueryService:
             ).fetchall()
 
             comp_by_win: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+            win_rows_by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
             if page_rows and self._table_exists(conn, "entity_behavioral_windows"):
                 win_cols = {
                     c[1]
                     for c in conn.execute("PRAGMA table_info(entity_behavioral_windows)").fetchall()
                 }
-                if "agg_distinct_counts_json" in win_cols and "aggregation_origin" in win_cols:
-                    page_hashes = sorted({str(r["entity_key_hash"]) for r in page_rows})
-                    page_starts = sorted({str(r["window_start"]) for r in page_rows})
-                    ph_h = ",".join("?" for _ in page_hashes)
-                    ph_s = ",".join("?" for _ in page_starts)
-                    wrows = conn.execute(
-                        f"""
-                        SELECT source_id, entity_type, entity_key_hash, window_start,
-                               agg_distinct_counts_json, aggregation_origin
-                        FROM entity_behavioral_windows
-                        WHERE window_minutes = 15
-                          AND entity_key_hash IN ({ph_h})
-                          AND window_start IN ({ph_s})
-                        """,
-                        tuple(page_hashes) + tuple(page_starts),
-                    ).fetchall()
-                    for wr in wrows:
+                extra_wcols = ""
+                if "agg_distinct_counts_json" in win_cols:
+                    extra_wcols += ", agg_distinct_counts_json"
+                if "aggregation_origin" in win_cols:
+                    extra_wcols += ", aggregation_origin"
+                page_hashes = sorted({str(r["entity_key_hash"]) for r in page_rows})
+                page_starts = sorted({str(r["window_start"]) for r in page_rows})
+                ph_h = ",".join("?" for _ in page_hashes)
+                ph_s = ",".join("?" for _ in page_starts)
+                wrows = conn.execute(
+                    f"""
+                    SELECT source_id, entity_type, entity_key_hash,
+                           window_minutes, window_start, window_end{extra_wcols}
+                    FROM entity_behavioral_windows
+                    WHERE window_minutes = 15
+                      AND entity_key_hash IN ({ph_h})
+                      AND window_start IN ({ph_s})
+                    """,
+                    tuple(page_hashes) + tuple(page_starts),
+                ).fetchall()
+                for wr in wrows:
+                    wdict = dict(wr)
+                    wkey = (
+                        str(wdict["source_id"]),
+                        str(wdict["entity_type"]),
+                        str(wdict["entity_key_hash"]),
+                        str(wdict["window_start"]),
+                    )
+                    win_rows_by_key[wkey] = wdict
+                    if "agg_distinct_counts_json" in win_cols and "aggregation_origin" in win_cols:
                         comp = self._parse_completeness_from_row(
-                            wr["agg_distinct_counts_json"],
-                            wr["aggregation_origin"],
+                            wdict.get("agg_distinct_counts_json"),
+                            wdict.get("aggregation_origin"),
                             {},
                         )
                         if comp is not None:
-                            comp_by_win[
-                                (
-                                    str(wr["source_id"]),
-                                    str(wr["entity_type"]),
-                                    str(wr["entity_key_hash"]),
-                                    str(wr["window_start"]),
-                                )
-                            ] = comp
+                            comp_by_win[wkey] = comp
+
+        coverage_available, coverage_by_key = self._load_behavioral_coverage_rows(
+            [(str(r["source_id"]), str(r["window_start"]), str(r["window_end"])) for r in page_rows]
+        )
 
         activities: list[dict[str, Any]] = []
         for r in page_rows:
@@ -1693,11 +2026,9 @@ class AnalyticsQueryService:
                     "host" if item["entity_type"] in {"workstation", "server"} else str(item["entity_type"])
                 )
             )
-            win_comp = comp_by_win.get(
-                (str(item["source_id"]), str(item["entity_type"]), str(item["entity_key_hash"]), str(item["window_start"]))
-            ) or comp_by_win.get(
-                (str(item["source_id"]), coarse_ent, str(item["entity_key_hash"]), str(item["window_start"]))
-            )
+            exact_wkey = (str(item["source_id"]), str(item["entity_type"]), str(item["entity_key_hash"]), str(item["window_start"]))
+            coarse_wkey = (str(item["source_id"]), coarse_ent, str(item["entity_key_hash"]), str(item["window_start"]))
+            win_comp = comp_by_win.get(exact_wkey) or comp_by_win.get(coarse_wkey)
             if win_comp is not None or isinstance(bc.get("aggregation_completeness"), dict):
                 merged_comp = dict(win_comp) if win_comp is not None else {}
                 if isinstance(bc.get("aggregation_completeness"), dict):
@@ -1706,6 +2037,17 @@ class AnalyticsQueryService:
                     else:
                         merged_comp["rule_context"] = bc["aggregation_completeness"]
                 item["aggregation_completeness"] = merged_comp
+
+            matched_wrow = win_rows_by_key.get(exact_wkey) or win_rows_by_key.get(coarse_wkey)
+            cov_key = (str(item["source_id"]), str(item["window_start"]), str(item["window_end"]))
+            item["data_quality"] = _evaluate_activity_data_quality(
+                anomaly_window_start=item.get("window_start"),
+                anomaly_window_end=item.get("window_end"),
+                window_row=matched_wrow,
+                baseline_comparison=bc,
+                coverage_available=coverage_available,
+                coverage_rows=coverage_by_key.get(cov_key, []),
+            )
             activities.append(item)
 
         buckets_map: dict[int, dict[str, Any]] = {}
@@ -1839,6 +2181,7 @@ class AnalyticsQueryService:
             win_summary: Optional[dict[str, Any]] = None
             raw_agg_dist: Optional[str] = None
             agg_origin: Optional[str] = None
+            wrow_dict: Optional[dict[str, Any]] = None
             if self._table_exists(conn, "entity_behavioral_windows"):
                 win_cols = {
                     c[1]
@@ -1851,18 +2194,20 @@ class AnalyticsQueryService:
                     extra += ", aggregation_origin"
                 wrow = conn.execute(
                     f"""
-                    SELECT event_count, counters_json, window_minutes{extra}
+                    SELECT event_count, counters_json, window_minutes, window_start, window_end{extra}
                     FROM entity_behavioral_windows
                     WHERE source_id = ?
                       AND entity_key_hash = ?
                       AND window_start = ?
                       AND window_minutes = 15
                       AND entity_type IN (?, ?)
+                    ORDER BY CASE WHEN entity_type = ? THEN 0 ELSE 1 END
                     LIMIT 1
                     """,
-                    (sid, ehash, wstart, etype, coarse_ent),
+                    (sid, ehash, wstart, etype, coarse_ent, etype),
                 ).fetchone()
                 if wrow is not None:
+                    wrow_dict = dict(wrow)
                     raw_agg_dist = wrow["agg_distinct_counts_json"] if "agg_distinct_counts_json" in win_cols else None
                     agg_origin = wrow["aggregation_origin"] if "aggregation_origin" in win_cols else None
                     distinct_counts: dict[str, int] = {}
@@ -1906,6 +2251,18 @@ class AnalyticsQueryService:
                 raw_agg_dist, agg_origin, bc
             )
             item["window_summary"] = win_summary
+
+            cov_avail, cov_map = self._load_behavioral_coverage_rows(
+                [(sid, wstart, str(item["window_end"]))]
+            )
+            item["data_quality"] = _evaluate_activity_data_quality(
+                anomaly_window_start=wstart,
+                anomaly_window_end=item.get("window_end"),
+                window_row=wrow_dict,
+                baseline_comparison=bc,
+                coverage_available=cov_avail,
+                coverage_rows=cov_map.get((sid, wstart, str(item["window_end"])), []),
+            )
 
             entity_context: dict[str, Any] = {
                 "entity_key_hash": ehash,

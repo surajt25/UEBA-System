@@ -7,13 +7,25 @@ Never returns raw usernames, raw hostnames, raw payloads, or secrets.
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, Iterable, Iterator, Optional
 
+from detection.detector_registry import (
+    ANOMALY_TYPE_TO_CATEGORY,
+    BEHAVIORAL_ACTIVITY_CATEGORIES,
+    get_behavioral_category_metadata,
+    resolve_behavioral_category,
+)
+from detection.rule_engine import MITRE_ATTACK_MAP
 from entities.identity_vault import IdentityVault
+from extraction.source_registry import get_all_sources
 from features.feature_aggregator import FeatureAggregator
+from normalization.ecs_mapper import normalize_ip
 
 
 def _parse_utc_bound(raw: Optional[str], field_name: str) -> Optional[datetime]:
@@ -51,6 +63,7 @@ class AnalyticsQueryService:
         db_path: Path,
         checkpoint_db_path: Optional[Path] = None,
         identity_vault: Optional[IdentityVault] = None,
+        hmac_key: Optional[str] = None,
     ):
         self.db_path = Path(db_path).expanduser()
         self.checkpoint_db_path = (
@@ -59,6 +72,21 @@ class AnalyticsQueryService:
             else self.db_path
         )
         self.identity_vault = identity_vault
+        if hmac_key is not None and len(hmac_key.encode("utf-8")) >= 32:
+            self._hmac_key: Optional[bytes] = hmac_key.encode("utf-8")
+        else:
+            self._hmac_key = None
+
+    def _hash_entity_id(self, value: str) -> Optional[str]:
+        clean = str(value).strip()
+        if not clean:
+            return None
+        if self.identity_vault is not None:
+            return self.identity_vault.hash_entity(clean)
+        if self._hmac_key is not None:
+            msg = f"entity:{clean}".encode("utf-8")
+            return hmac.new(self._hmac_key, msg, hashlib.sha256).hexdigest()
+        return None
 
     def resolve_labels(self, hashes: Iterable[str], include_labels: bool) -> dict[str, dict[str, Any]]:
         if not include_labels or self.identity_vault is None:
@@ -1209,3 +1237,732 @@ class AnalyticsQueryService:
             "window_count": total_windows,
             "by_source": by_source,
         }
+
+    _BEHAVIORAL_ENTITY_GROUPS: dict[str, tuple[str, ...]] = {
+        "user": ("user", "human_user", "service_account", "privileged_account"),
+        "human_user": ("human_user",),
+        "service_account": ("service_account",),
+        "privileged_account": ("privileged_account",),
+        "host": ("host", "workstation", "server"),
+        "workstation": ("workstation",),
+        "server": ("server",),
+        "network": ("network", "network_endpoint"),
+        "network_endpoint": ("network_endpoint",),
+        "process": ("process",),
+        "file": ("file", "file_resource"),
+        "file_resource": ("file_resource",),
+        "application": ("application",),
+    }
+
+    _VALID_SEVERITIES = frozenset({"informational", "low", "medium", "high", "critical"})
+
+    def _resolve_entity_filter_hashes(
+        self,
+        raw_value: str,
+        *,
+        coarse_type: str,
+        include_labels: bool,
+    ) -> set[str]:
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return set()
+        if re.fullmatch(r"[a-f0-9]{64}", cleaned.lower()):
+            return {cleaned.lower()}
+
+        hashes: set[str] = set()
+        if include_labels and self.identity_vault is not None and self.identity_vault.enabled:
+            vault_query = cleaned
+            if coarse_type == "network":
+                norm_ip_v = normalize_ip(cleaned)
+                if norm_ip_v:
+                    vault_query = norm_ip_v
+            hashes.update(self.identity_vault.search_hashes(vault_query, coarse_type=coarse_type, limit=200))
+
+        # Exact pseudonym fallback even when Identity Vault label resolution is disabled
+        candidates = [cleaned, cleaned.casefold()]
+        if coarse_type == "network":
+            norm_ip_v = normalize_ip(cleaned)
+            if norm_ip_v:
+                candidates.append(norm_ip_v)
+        for cand in candidates:
+            h = self._hash_entity_id(cand)
+            if h:
+                hashes.add(h)
+        return hashes
+
+    @staticmethod
+    def _parse_completeness_from_row(
+        raw_agg_dist: Optional[str],
+        aggregation_origin: Optional[str],
+        baseline_comp: dict[str, Any],
+    ) -> Optional[dict[str, Any]]:
+        comp: Optional[dict[str, Any]] = None
+        if raw_agg_dist:
+            try:
+                parsed = json.loads(raw_agg_dist)
+                if isinstance(parsed, dict) and isinstance(parsed.get("__completeness__"), dict):
+                    comp = parsed["__completeness__"]
+            except Exception:
+                comp = None
+        if comp is None and aggregation_origin is not None:
+            origin = str(aggregation_origin).strip().lower()
+            if origin == "es_aggregation":
+                comp = {"overall": "unknown", "legacy_unverified": True}
+            elif origin == "events":
+                comp = {"overall": "complete"}
+        if isinstance(baseline_comp.get("aggregation_completeness"), dict):
+            bc_comp = baseline_comp["aggregation_completeness"]
+            if comp is None:
+                comp = dict(bc_comp)
+            else:
+                comp = {**comp, "rule_context": bc_comp}
+        return comp
+
+    def _build_behavioral_where(
+        self,
+        *,
+        category: Optional[str] = None,
+        anomaly_type: Optional[str] = None,
+        severity: Optional[str] = None,
+        source_id: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        user: Optional[str] = None,
+        ip: Optional[str] = None,
+        host: Optional[str] = None,
+        search: Optional[str] = None,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
+        include_labels: bool = False,
+    ) -> tuple[str, list[Any]]:
+        start_iso, end_iso = _normalize_time_bounds(start_time, end_time)
+
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        # Constrain to registered behavioral activity types (intersected with category/anomaly_type)
+        allowed_types = set(ANOMALY_TYPE_TO_CATEGORY.keys())
+        resolved_cat = resolve_behavioral_category(category)
+        if resolved_cat is not None:
+            cat_types = set(BEHAVIORAL_ACTIVITY_CATEGORIES[resolved_cat]["anomaly_types"])
+            allowed_types &= cat_types
+
+        if anomaly_type is not None and str(anomaly_type).strip():
+            norm_atype = str(anomaly_type).strip().lower()
+            if norm_atype not in ANOMALY_TYPE_TO_CATEGORY:
+                raise ValueError(f"Unknown behavioral activity anomaly_type: {anomaly_type}")
+            allowed_types &= {norm_atype}
+
+        if not allowed_types:
+            clauses.append("1 = 0")
+        else:
+            sorted_types = sorted(allowed_types)
+            ph = ",".join("?" for _ in sorted_types)
+            clauses.append(f"anomaly_type IN ({ph})")
+            params.extend(sorted_types)
+
+        if severity is not None and str(severity).strip():
+            norm_sev = str(severity).strip().lower()
+            if norm_sev not in self._VALID_SEVERITIES:
+                raise ValueError(f"Invalid severity: {severity}")
+            clauses.append("severity = ?")
+            params.append(norm_sev)
+
+        if source_id is not None and str(source_id).strip():
+            norm_src = str(source_id).strip().lower()
+            if norm_src not in get_all_sources():
+                raise ValueError(f"Unknown source_id: {source_id}")
+            clauses.append("source_id = ?")
+            params.append(norm_src)
+
+        if entity_type is not None and str(entity_type).strip():
+            norm_et = str(entity_type).strip().lower()
+            group = self._BEHAVIORAL_ENTITY_GROUPS.get(norm_et)
+            if group is None:
+                raise ValueError(f"Unsupported entity_type: {entity_type}")
+            ph = ",".join("?" for _ in group)
+            clauses.append(f"entity_type IN ({ph})")
+            params.extend(group)
+
+        for val, coarse_t, ent_group_key in (
+            (user, "user", "user"),
+            (ip, "network", "network"),
+            (host, "host", "host"),
+        ):
+            if val is not None and str(val).strip():
+                group = self._BEHAVIORAL_ENTITY_GROUPS[ent_group_key]
+                ph_t = ",".join("?" for _ in group)
+                clauses.append(f"entity_type IN ({ph_t})")
+                params.extend(group)
+
+                matched = self._resolve_entity_filter_hashes(
+                    val,
+                    coarse_type=coarse_t,
+                    include_labels=include_labels,
+                )
+                if not matched:
+                    clauses.append("1 = 0")
+                else:
+                    sorted_h = sorted(matched)
+                    ph_h = ",".join("?" for _ in sorted_h)
+                    clauses.append(f"entity_key_hash IN ({ph_h})")
+                    params.extend(sorted_h)
+
+        if search is not None and str(search).strip():
+            cleaned_s = str(search).strip().lower()
+            search_hashes: set[str] = set()
+            if include_labels and self.identity_vault is not None and self.identity_vault.enabled:
+                search_hashes.update(self.identity_vault.search_hashes(search, limit=200))
+            for cand in {search.strip(), cleaned_s}:
+                h = self._hash_entity_id(cand)
+                if h:
+                    search_hashes.add(h)
+            norm_ip_s = normalize_ip(cleaned_s)
+            if norm_ip_s:
+                h_ip = self._hash_entity_id(norm_ip_s)
+                if h_ip:
+                    search_hashes.add(h_ip)
+
+            escaped_s = (
+                cleaned_s
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            like_pat = f"%{escaped_s}%"
+            sub_clauses = [
+                "entity_key_hash LIKE ? ESCAPE '\\'",
+                "anomaly_type LIKE ? ESCAPE '\\'",
+                "source_id LIKE ? ESCAPE '\\'",
+            ]
+            sub_params: list[Any] = [f"{escaped_s}%", like_pat, like_pat]
+            if search_hashes:
+                sorted_sh = sorted(search_hashes)
+                ph_sh = ",".join("?" for _ in sorted_sh)
+                sub_clauses.append(f"entity_key_hash IN ({ph_sh})")
+                sub_params.extend(sorted_sh)
+            clauses.append(f"({' OR '.join(sub_clauses)})")
+            params.extend(sub_params)
+
+        if start_iso is not None:
+            clauses.append("REPLACE(window_start, 'Z', '+00:00') >= ?")
+            params.append(start_iso)
+        if end_iso is not None:
+            clauses.append("REPLACE(window_start, 'Z', '+00:00') < ?")
+            params.append(end_iso)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, params
+
+    @staticmethod
+    def _empty_behavioral_summaries() -> dict[str, Any]:
+        return {
+            "total_matching": 0,
+            "by_category": {
+                cat_id: {"label": str(spec["label"]), "count": 0}
+                for cat_id, spec in BEHAVIORAL_ACTIVITY_CATEGORIES.items()
+            },
+            "by_severity": {
+                "critical": 0,
+                "high": 0,
+                "medium": 0,
+                "low": 0,
+                "informational": 0,
+            },
+        }
+
+    _VALID_BUCKET_MINUTES = frozenset({15, 60, 360, 1440})
+
+    @classmethod
+    def _resolve_behavioral_bucket_minutes(
+        cls,
+        start_time: Optional[str],
+        end_time: Optional[str],
+        requested: Optional[int],
+    ) -> int:
+        if requested is not None:
+            if requested not in cls._VALID_BUCKET_MINUTES:
+                raise ValueError("bucket_minutes must be one of 15, 60, 360, 1440.")
+            return requested
+        s_dt = _parse_utc_bound(start_time, "start_time")
+        e_dt = _parse_utc_bound(end_time, "end_time")
+        if s_dt is not None and e_dt is not None:
+            span_hours = (e_dt - s_dt).total_seconds() / 3600.0
+            if span_hours <= 36.0:
+                return 60
+            if span_hours <= 24.0 * 10.0:
+                return 360
+        return 1440
+
+    def list_behavioral_activity(
+        self,
+        *,
+        category: Optional[str] = None,
+        anomaly_type: Optional[str] = None,
+        severity: Optional[str] = None,
+        source_id: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        user: Optional[str] = None,
+        ip: Optional[str] = None,
+        host: Optional[str] = None,
+        search: Optional[str] = None,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
+        bucket_minutes: Optional[int] = None,
+        limit: int = 50,
+        offset: int = 0,
+        include_labels: bool = False,
+    ) -> dict[str, Any]:
+        """List persisted behavioral activity findings with summaries, timeline, pagination, and safe enrichment."""
+        if limit < 1 or limit > 200:
+            raise ValueError("limit must be between 1 and 200.")
+        if offset < 0 or offset > 10000:
+            raise ValueError("offset must be between 0 and 10000.")
+        resolved_bucket_minutes = self._resolve_behavioral_bucket_minutes(
+            start_time, end_time, bucket_minutes
+        )
+
+        where_sql, params = self._build_behavioral_where(
+            category=category,
+            anomaly_type=anomaly_type,
+            severity=severity,
+            source_id=source_id,
+            entity_type=entity_type,
+            user=user,
+            ip=ip,
+            host=host,
+            search=search,
+            start_time=start_time,
+            end_time=end_time,
+            include_labels=include_labels,
+        )
+
+        summaries = self._empty_behavioral_summaries()
+        if not self.db_path.exists():
+            return {
+                "activities": [],
+                "count": 0,
+                "total": 0,
+                "limit": limit,
+                "offset": offset,
+                "has_more": False,
+                "pagination": {
+                    "limit": limit,
+                    "offset": offset,
+                    "total": 0,
+                    "returned": 0,
+                    "has_more": False,
+                },
+                "summaries": summaries,
+                "timeline": [],
+                "timeline_bucket_minutes": resolved_bucket_minutes,
+            }
+
+        with self._db_session() as conn:
+            if not self._table_exists(conn, "anomalies"):
+                return {
+                    "activities": [],
+                    "count": 0,
+                    "total": 0,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": False,
+                    "pagination": {
+                        "limit": limit,
+                        "offset": offset,
+                        "total": 0,
+                        "returned": 0,
+                        "has_more": False,
+                    },
+                    "summaries": summaries,
+                }
+
+            sum_rows = conn.execute(
+                f"""
+                SELECT anomaly_type, severity, COUNT(*) AS cnt
+                FROM anomalies
+                {where_sql}
+                GROUP BY anomaly_type, severity
+                """,
+                tuple(params),
+            ).fetchall()
+
+            bucket_sec = resolved_bucket_minutes * 60
+            timeline_rows = conn.execute(
+                f"""
+                SELECT (CAST(strftime('%s', REPLACE(window_start, 'Z', '+00:00')) AS INTEGER) / ?) * ? AS bucket_epoch,
+                       severity,
+                       COUNT(*) AS cnt
+                FROM anomalies
+                {where_sql}
+                GROUP BY bucket_epoch, severity
+                ORDER BY bucket_epoch ASC
+                """,
+                (bucket_sec, bucket_sec, *params),
+            ).fetchall()
+
+            total = 0
+            for srow in sum_rows:
+                cnt = int(srow["cnt"])
+                total += cnt
+                cat_id = ANOMALY_TYPE_TO_CATEGORY.get(str(srow["anomaly_type"]))
+                if cat_id and cat_id in summaries["by_category"]:
+                    summaries["by_category"][cat_id]["count"] += cnt
+                sev_k = str(srow["severity"] or "").strip().lower()
+                if sev_k in summaries["by_severity"]:
+                    summaries["by_severity"][sev_k] += cnt
+            summaries["total_matching"] = total
+
+            page_rows = conn.execute(
+                f"""
+                SELECT anomaly_id, detector_type, anomaly_type, source_id,
+                       entity_type, entity_key_hash, window_start, window_end,
+                       severity, score, confidence, reason,
+                       feature_deviations_json, baseline_comparison_json,
+                       detected_at
+                FROM anomalies
+                {where_sql}
+                ORDER BY REPLACE(window_start, 'Z', '+00:00') DESC,
+                         REPLACE(detected_at, 'Z', '+00:00') DESC,
+                         anomaly_id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (*params, limit, offset),
+            ).fetchall()
+
+            comp_by_win: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+            if page_rows and self._table_exists(conn, "entity_behavioral_windows"):
+                win_cols = {
+                    c[1]
+                    for c in conn.execute("PRAGMA table_info(entity_behavioral_windows)").fetchall()
+                }
+                if "agg_distinct_counts_json" in win_cols and "aggregation_origin" in win_cols:
+                    page_hashes = sorted({str(r["entity_key_hash"]) for r in page_rows})
+                    page_starts = sorted({str(r["window_start"]) for r in page_rows})
+                    ph_h = ",".join("?" for _ in page_hashes)
+                    ph_s = ",".join("?" for _ in page_starts)
+                    wrows = conn.execute(
+                        f"""
+                        SELECT source_id, entity_type, entity_key_hash, window_start,
+                               agg_distinct_counts_json, aggregation_origin
+                        FROM entity_behavioral_windows
+                        WHERE window_minutes = 15
+                          AND entity_key_hash IN ({ph_h})
+                          AND window_start IN ({ph_s})
+                        """,
+                        tuple(page_hashes) + tuple(page_starts),
+                    ).fetchall()
+                    for wr in wrows:
+                        comp = self._parse_completeness_from_row(
+                            wr["agg_distinct_counts_json"],
+                            wr["aggregation_origin"],
+                            {},
+                        )
+                        if comp is not None:
+                            comp_by_win[
+                                (
+                                    str(wr["source_id"]),
+                                    str(wr["entity_type"]),
+                                    str(wr["entity_key_hash"]),
+                                    str(wr["window_start"]),
+                                )
+                            ] = comp
+
+        activities: list[dict[str, Any]] = []
+        for r in page_rows:
+            item = dict(r)
+            cat_meta = get_behavioral_category_metadata(str(item["anomaly_type"]))
+            if cat_meta is not None:
+                item.update(cat_meta)
+            raw_fd = item.pop("feature_deviations_json", "{}")
+            raw_bc = item.pop("baseline_comparison_json", "{}")
+            try:
+                item["feature_deviations"] = json.loads(raw_fd) if raw_fd else {}
+            except Exception:
+                item["feature_deviations"] = {}
+            try:
+                bc = json.loads(raw_bc) if raw_bc else {}
+            except Exception:
+                bc = {}
+            if not isinstance(bc, dict):
+                bc = {}
+            item["baseline_comparison"] = bc
+            item["mitre_attack"] = bc.get("mitre_attack") or MITRE_ATTACK_MAP.get(str(item["anomaly_type"]))
+
+            coarse_ent = "network" if item["entity_type"] == "network_endpoint" else (
+                "user" if item["entity_type"] in {"human_user", "service_account", "privileged_account"} else (
+                    "host" if item["entity_type"] in {"workstation", "server"} else str(item["entity_type"])
+                )
+            )
+            win_comp = comp_by_win.get(
+                (str(item["source_id"]), str(item["entity_type"]), str(item["entity_key_hash"]), str(item["window_start"]))
+            ) or comp_by_win.get(
+                (str(item["source_id"]), coarse_ent, str(item["entity_key_hash"]), str(item["window_start"]))
+            )
+            if win_comp is not None or isinstance(bc.get("aggregation_completeness"), dict):
+                merged_comp = dict(win_comp) if win_comp is not None else {}
+                if isinstance(bc.get("aggregation_completeness"), dict):
+                    if not merged_comp:
+                        merged_comp = dict(bc["aggregation_completeness"])
+                    else:
+                        merged_comp["rule_context"] = bc["aggregation_completeness"]
+                item["aggregation_completeness"] = merged_comp
+            activities.append(item)
+
+        buckets_map: dict[int, dict[str, Any]] = {}
+        for trow in timeline_rows:
+            raw_ep = trow["bucket_epoch"]
+            if raw_ep is None:
+                continue
+            ep = int(raw_ep)
+            entry = buckets_map.get(ep)
+            if entry is None:
+                entry = {
+                    "bucket_start": datetime.fromtimestamp(ep, tz=timezone.utc).isoformat(),
+                    "critical": 0,
+                    "high": 0,
+                    "medium": 0,
+                    "low": 0,
+                    "informational": 0,
+                    "total": 0,
+                }
+                buckets_map[ep] = entry
+            sev_t = str(trow["severity"] or "").strip().lower()
+            cnt_t = int(trow["cnt"])
+            if sev_t in self._VALID_SEVERITIES:
+                entry[sev_t] += cnt_t
+            entry["total"] += cnt_t
+
+        # If both bounds are provided and total buckets <= 200, include genuine 0-count intervals
+        timeline: list[dict[str, Any]] = []
+        if total > 0:
+            s_bound = _parse_utc_bound(start_time, "start_time")
+            e_bound = _parse_utc_bound(end_time, "end_time")
+            if s_bound is not None and e_bound is not None:
+                s_ep = (int(s_bound.timestamp()) // bucket_sec) * bucket_sec
+                e_ep = int(e_bound.timestamp())
+                grid_count = max(0, (e_ep - s_ep + bucket_sec - 1) // bucket_sec)
+                if 1 <= grid_count <= 200:
+                    for ep in range(s_ep, s_ep + grid_count * bucket_sec, bucket_sec):
+                        if ep >= e_ep:
+                            break
+                        timeline.append(
+                            buckets_map.get(
+                                ep,
+                                {
+                                    "bucket_start": datetime.fromtimestamp(ep, tz=timezone.utc).isoformat(),
+                                    "critical": 0,
+                                    "high": 0,
+                                    "medium": 0,
+                                    "low": 0,
+                                    "informational": 0,
+                                    "total": 0,
+                                },
+                            )
+                        )
+            if not timeline:
+                timeline = [buckets_map[ep] for ep in sorted(buckets_map.keys())]
+
+        self._attach_labels_to_items(activities, include_labels=include_labels)
+        has_more = (offset + len(activities)) < total
+        return {
+            "activities": activities,
+            "count": len(activities),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
+            "pagination": {
+                "limit": limit,
+                "offset": offset,
+                "total": total,
+                "returned": len(activities),
+                "has_more": has_more,
+            },
+            "summaries": summaries,
+            "timeline": timeline,
+            "timeline_bucket_minutes": resolved_bucket_minutes,
+        }
+
+    def get_behavioral_activity_detail(
+        self,
+        activity_id: str,
+        *,
+        include_labels: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Retrieve a single behavioral activity finding and safe investigation context."""
+        if not self.db_path.exists():
+            return None
+
+        with self._db_session() as conn:
+            if not self._table_exists(conn, "anomalies"):
+                return None
+
+            row = conn.execute(
+                "SELECT * FROM anomalies WHERE anomaly_id = ?",
+                (activity_id,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            item = dict(row)
+            cat_meta = get_behavioral_category_metadata(str(item["anomaly_type"]))
+            if cat_meta is None:
+                return None
+            item.update(cat_meta)
+
+            raw_fd = item.pop("feature_deviations_json", "{}")
+            raw_bc = item.pop("baseline_comparison_json", "{}")
+            try:
+                item["feature_deviations"] = json.loads(raw_fd) if raw_fd else {}
+            except Exception:
+                item["feature_deviations"] = {}
+            try:
+                bc = json.loads(raw_bc) if raw_bc else {}
+            except Exception:
+                bc = {}
+            if not isinstance(bc, dict):
+                bc = {}
+            item["baseline_comparison"] = bc
+            item["mitre_attack"] = bc.get("mitre_attack") or MITRE_ATTACK_MAP.get(str(item["anomaly_type"]))
+
+            ehash = str(item["entity_key_hash"])
+            sid = str(item["source_id"])
+            etype = str(item["entity_type"])
+            wstart = str(item["window_start"])
+
+            coarse_ent = "network" if etype == "network_endpoint" else (
+                "user" if etype in {"human_user", "service_account", "privileged_account"} else (
+                    "host" if etype in {"workstation", "server"} else etype
+                )
+            )
+
+            win_summary: Optional[dict[str, Any]] = None
+            raw_agg_dist: Optional[str] = None
+            agg_origin: Optional[str] = None
+            if self._table_exists(conn, "entity_behavioral_windows"):
+                win_cols = {
+                    c[1]
+                    for c in conn.execute("PRAGMA table_info(entity_behavioral_windows)").fetchall()
+                }
+                extra = ""
+                if "agg_distinct_counts_json" in win_cols:
+                    extra += ", agg_distinct_counts_json"
+                if "aggregation_origin" in win_cols:
+                    extra += ", aggregation_origin"
+                wrow = conn.execute(
+                    f"""
+                    SELECT event_count, counters_json, window_minutes{extra}
+                    FROM entity_behavioral_windows
+                    WHERE source_id = ?
+                      AND entity_key_hash = ?
+                      AND window_start = ?
+                      AND window_minutes = 15
+                      AND entity_type IN (?, ?)
+                    LIMIT 1
+                    """,
+                    (sid, ehash, wstart, etype, coarse_ent),
+                ).fetchone()
+                if wrow is not None:
+                    raw_agg_dist = wrow["agg_distinct_counts_json"] if "agg_distinct_counts_json" in win_cols else None
+                    agg_origin = wrow["aggregation_origin"] if "aggregation_origin" in win_cols else None
+                    distinct_counts: dict[str, int] = {}
+                    if self._table_exists(conn, "entity_window_distinct_sets"):
+                        for dr in conn.execute(
+                            """
+                            SELECT metric_name, COUNT(*) AS cnt
+                            FROM entity_window_distinct_sets
+                            WHERE source_id = ?
+                              AND entity_key_hash = ?
+                              AND window_start = ?
+                              AND window_minutes = 15
+                              AND entity_type IN (?, ?)
+                            GROUP BY metric_name
+                            """,
+                            (sid, ehash, wstart, etype, coarse_ent),
+                        ).fetchall():
+                            distinct_counts[str(dr["metric_name"])] = int(dr["cnt"])
+                    if raw_agg_dist:
+                        try:
+                            parsed_ad = json.loads(raw_agg_dist)
+                            if isinstance(parsed_ad, dict):
+                                for dk, dv in parsed_ad.items():
+                                    if not str(dk).startswith("__") and not isinstance(dv, bool) and isinstance(dv, (int, float)):
+                                        distinct_counts[str(dk)] = int(dv)
+                        except Exception:
+                            pass
+                    try:
+                        counters_val = json.loads(wrow["counters_json"])
+                    except Exception:
+                        counters_val = {}
+                    win_summary = {
+                        "window_minutes": int(wrow["window_minutes"]),
+                        "event_count": int(wrow["event_count"]),
+                        "counters": counters_val,
+                        "distinct_counts": distinct_counts,
+                        "aggregation_origin": agg_origin or "events",
+                    }
+
+            item["aggregation_completeness"] = self._parse_completeness_from_row(
+                raw_agg_dist, agg_origin, bc
+            )
+            item["window_summary"] = win_summary
+
+            entity_context: dict[str, Any] = {
+                "entity_key_hash": ehash,
+                "entity_type": etype,
+                "classifications": [],
+                "risk_score": None,
+                "risk_level": None,
+            }
+            if self._table_exists(conn, "entity_registry"):
+                erows = conn.execute(
+                    "SELECT entity_type FROM entity_registry WHERE entity_key_hash = ?",
+                    (ehash,),
+                ).fetchall()
+                entity_context["classifications"] = [str(er["entity_type"]) for er in erows]
+            if self._table_exists(conn, "entity_risk_scores"):
+                rrow = conn.execute(
+                    """
+                    SELECT risk_score, risk_level
+                    FROM entity_risk_scores
+                    WHERE entity_key_hash = ?
+                    ORDER BY risk_score DESC
+                    LIMIT 1
+                    """,
+                    (ehash,),
+                ).fetchone()
+                if rrow is not None:
+                    entity_context["risk_score"] = float(rrow["risk_score"])
+                    entity_context["risk_level"] = str(rrow["risk_level"])
+            item["entity_context"] = entity_context
+
+            related_alerts: list[dict[str, Any]] = []
+            if self._table_exists(conn, "alerts"):
+                arows = conn.execute(
+                    """
+                    SELECT alert_id, title, severity, status, created_at, updated_at, related_anomaly_ids_json
+                    FROM alerts
+                    WHERE entity_key_hash = ?
+                    ORDER BY updated_at DESC
+                    LIMIT 100
+                    """,
+                    (ehash,),
+                ).fetchall()
+                for ar in arows:
+                    try:
+                        rel_ids = json.loads(ar["related_anomaly_ids_json"] or "[]")
+                    except Exception:
+                        rel_ids = []
+                    if activity_id in rel_ids:
+                        related_alerts.append({
+                            "alert_id": str(ar["alert_id"]),
+                            "title": str(ar["title"]),
+                            "severity": str(ar["severity"]),
+                            "status": str(ar["status"]),
+                            "created_at": str(ar["created_at"]),
+                            "updated_at": str(ar["updated_at"]),
+                        })
+            item["related_alerts"] = related_alerts
+
+        self._attach_labels_to_items([item], include_labels=include_labels)
+        return item

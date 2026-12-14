@@ -248,6 +248,61 @@ def build_v1_router(
         query_service._attach_labels_to_items([item], include_labels=True)
         return item
 
+    @router.get("/behavioral-activity")
+    def list_behavioral_activity(
+        category: Optional[str] = Query(default=None, max_length=64),
+        anomaly_type: Optional[str] = Query(default=None, max_length=64),
+        severity: Optional[SeverityLiteral] = Query(default=None),
+        source_id: Optional[str] = Query(default=None, max_length=64),
+        entity_type: Optional[str] = Query(default=None, max_length=32),
+        user: Optional[str] = Query(default=None, max_length=128),
+        ip: Optional[str] = Query(default=None, max_length=128),
+        host: Optional[str] = Query(default=None, max_length=128),
+        search: Optional[str] = Query(default=None, max_length=128),
+        start_time: Optional[str] = Query(default=None, max_length=64),
+        end_time: Optional[str] = Query(default=None, max_length=64),
+        bucket_minutes: Optional[int] = Query(default=None, ge=15, le=1440),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=10000),
+        _: AuthenticatedPrincipal = Depends(require_analyst),
+    ) -> dict:
+        try:
+            return query_service.list_behavioral_activity(
+                category=category,
+                anomaly_type=anomaly_type,
+                severity=severity,
+                source_id=source_id,
+                entity_type=entity_type,
+                user=user,
+                ip=ip,
+                host=host,
+                search=search,
+                start_time=start_time,
+                end_time=end_time,
+                bucket_minutes=bucket_minutes,
+                limit=limit,
+                offset=offset,
+                include_labels=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    @router.get("/behavioral-activity/{activity_id}")
+    def get_behavioral_activity_detail(
+        activity_id: str = ApiPath(..., pattern=ID_REGEX),
+        _: AuthenticatedPrincipal = Depends(require_analyst),
+    ) -> dict:
+        detail = query_service.get_behavioral_activity_detail(
+            activity_id,
+            include_labels=True,
+        )
+        if detail is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Behavioral activity not found.",
+            )
+        return detail
+
     @router.get("/anomalies/{anomaly_id}/evidence")
     def get_anomaly_evidence(
         anomaly_id: str = ApiPath(..., pattern=ID_REGEX),

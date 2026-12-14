@@ -6,7 +6,7 @@ required telemetry dimensions, and underlying rule/statistical/ML checks.
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 
 @dataclass(frozen=True)
@@ -173,6 +173,97 @@ def validate_checks(check_ids: list[str] | tuple[str, ...] | None) -> tuple[str,
 
 def list_detection_checks() -> list[dict[str, Any]]:
     return [spec.to_dict() for spec in DETECTION_CHECKS.values()]
+
+
+BEHAVIORAL_ACTIVITY_CATEGORIES: dict[str, dict[str, Any]] = {
+    "new_process_execution": {
+        "category": "new_process_execution",
+        "label": "New Process Execution",
+        "description": "First-seen and suspicious process/script executions relative to causal history.",
+        "anomaly_types": (
+            "new_process_execution",
+            "suspicious_process_execution",
+        ),
+    },
+    "new_host_access": {
+        "category": "new_host_access",
+        "label": "New Host Access",
+        "description": "First-time user-to-host access, newly discovered hosts, and unusual remote/fan-out host activity.",
+        "anomaly_types": (
+            "new_host_access",
+            "newly_discovered_host",
+            "unusual_remote_logon",
+            "unusual_host_fanout",
+        ),
+    },
+    "off_shift_activity": {
+        "category": "off_shift_activity",
+        "label": "Off-Shift Activity",
+        "description": "Activity occurring outside configured working schedules or habitual behavioral hours.",
+        "anomaly_types": (
+            "off_shift_activity",
+            "unusual_login_hour",
+        ),
+    },
+    "failed_authentication": {
+        "category": "failed_authentication",
+        "label": "Failed Authentication",
+        "description": "Repeated logon failures, Kerberos pre-auth spikes, password spraying, brute force, and fail-to-success sequences.",
+        "anomaly_types": (
+            "repeated_failed_authentication",
+            "kerberos_preauth_failures",
+            "failed_then_success_authentication",
+            "ip_brute_force_source",
+            "ip_password_spraying",
+        ),
+    },
+    "reconnaissance_discovery": {
+        "category": "reconnaissance_discovery",
+        "label": "Reconnaissance / Discovery",
+        "description": "Endpoint discovery command activity, network port scanning, and destination fan-out reconnaissance.",
+        "anomaly_types": (
+            "endpoint_reconnaissance_command",
+            "ip_network_scanning",
+            "unusual_destination_fanout",
+        ),
+    },
+}
+
+ANOMALY_TYPE_TO_CATEGORY: dict[str, str] = {
+    atype: cat_id
+    for cat_id, spec in BEHAVIORAL_ACTIVITY_CATEGORIES.items()
+    for atype in spec["anomaly_types"]
+}
+
+_CATEGORY_ALIASES: dict[str, str] = {
+    **{cat_id: cat_id for cat_id in BEHAVIORAL_ACTIVITY_CATEGORIES},
+    **{spec["label"].casefold(): cat_id for cat_id, spec in BEHAVIORAL_ACTIVITY_CATEGORIES.items()},
+    "reconnaissance": "reconnaissance_discovery",
+    "discovery": "reconnaissance_discovery",
+}
+
+
+def resolve_behavioral_category(value: Optional[str]) -> Optional[str]:
+    """Normalize and validate a behavioral activity category identifier or display label."""
+    if value is None:
+        return None
+    cleaned = str(value).strip().casefold()
+    if not cleaned:
+        return None
+    if cleaned in _CATEGORY_ALIASES:
+        return _CATEGORY_ALIASES[cleaned]
+    raise ValueError(f"Unknown behavioral activity category: {value}")
+
+
+def get_behavioral_category_metadata(anomaly_type: str) -> Optional[dict[str, str]]:
+    """Return canonical category id and label for a registered behavioral anomaly type."""
+    cat_id = ANOMALY_TYPE_TO_CATEGORY.get(str(anomaly_type).strip())
+    if not cat_id:
+        return None
+    return {
+        "category": cat_id,
+        "category_label": str(BEHAVIORAL_ACTIVITY_CATEGORIES[cat_id]["label"]),
+    }
 
 
 def check_supports_source(check_id: str, source_id: str) -> bool:

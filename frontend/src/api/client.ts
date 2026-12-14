@@ -7,6 +7,9 @@ import type {
   AnomalyRecord,
   AuthSession,
   BaselineRecord,
+  BehavioralActivityDetail,
+  BehavioralActivityListResponse,
+  BehavioralActivityQueryParams,
   DetectionCheckSpec,
   EntityDetail,
   EntityRow,
@@ -257,6 +260,37 @@ export const uebaApi = {
       { signal: opts.signal }
     );
   },
+
+  behavioralActivity: (
+    params: BehavioralActivityQueryParams = {},
+    opts: ApiRequestOptions = {}
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.category) qs.set("category", params.category);
+    if (params.anomaly_type) qs.set("anomaly_type", params.anomaly_type);
+    if (params.severity) qs.set("severity", params.severity);
+    if (params.source_id) qs.set("source_id", params.source_id);
+    if (params.entity_type) qs.set("entity_type", params.entity_type);
+    if (params.user) qs.set("user", params.user);
+    if (params.ip) qs.set("ip", params.ip);
+    if (params.host) qs.set("host", params.host);
+    if (params.search) qs.set("search", params.search);
+    if (params.start_time) qs.set("start_time", params.start_time);
+    if (params.end_time) qs.set("end_time", params.end_time);
+    if (params.bucket_minutes !== undefined) qs.set("bucket_minutes", String(params.bucket_minutes));
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<BehavioralActivityListResponse>(
+      `/api/v1/behavioral-activity${suffix}`,
+      { signal: opts.signal }
+    );
+  },
+  behavioralActivityDetail: (activityId: string, opts: ApiRequestOptions = {}) =>
+    requestJson<BehavioralActivityDetail>(
+      `/api/v1/behavioral-activity/${activityId}`,
+      { signal: opts.signal }
+    ),
 
   alerts: (
     params: { status?: AlertStatus; severity?: Severity; limit?: number } = {},

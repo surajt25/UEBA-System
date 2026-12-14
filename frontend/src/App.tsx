@@ -11,6 +11,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Play,
+  Radar,
   RefreshCw,
   Shield,
   Users,
@@ -32,6 +33,11 @@ import type { AuthSession, OverviewResponse, StatisticsResponse } from "./types/
 const OverviewPanel = lazy(() =>
   import("./components/OverviewPanel").then((m) => ({ default: m.OverviewPanel }))
 );
+const BehavioralActivityPanel = lazy(() =>
+  import("./components/BehavioralActivityPanel").then((m) => ({
+    default: m.BehavioralActivityPanel,
+  }))
+);
 const IpAnalyticsPanel = lazy(() =>
   import("./components/IpAnalyticsPanel").then((m) => ({ default: m.IpAnalyticsPanel }))
 );
@@ -51,12 +57,24 @@ const AnalysisTriggerModal = lazy(() =>
   import("./components/AnalysisTriggerModal").then((m) => ({ default: m.AnalysisTriggerModal }))
 );
 
-type TabId = "overview" | "entities" | "ips" | "anomalies" | "telemetry" | "incidents";
+type TabId =
+  | "overview"
+  | "behavioral"
+  | "entities"
+  | "ips"
+  | "anomalies"
+  | "telemetry"
+  | "incidents";
 
 const TAB_META: Record<TabId, { label: string; subtitle: string }> = {
   overview: {
     label: "Overview",
     subtitle: "Security posture, high-risk entities, and recent anomaly detections",
+  },
+  behavioral: {
+    label: "Behavioral Activity",
+    subtitle:
+      "New process execution, host access, off-shift activity, failed authentication, and reconnaissance",
   },
   ips: {
     label: "IP Intelligence",
@@ -234,6 +252,7 @@ export function App() {
     badge?: number;
   }> = [
     { id: "overview", label: "Overview", icon: Shield },
+    { id: "behavioral", label: "Behavioral Activity", icon: Radar, analystOnly: true },
     { id: "ips", label: "IP Intelligence", icon: Globe, analystOnly: true },
     { id: "entities", label: "Entity & Baselines", icon: Users, analystOnly: true },
     {
@@ -492,6 +511,12 @@ export function App() {
               <OverviewPanel
                 overview={overview}
                 statistics={statistics}
+                onSelectEntity={openEntityDetail}
+                onSelectIp={openIpDetail}
+              />
+            )}
+            {tab === "behavioral" && (
+              <BehavioralActivityPanel
                 onSelectEntity={openEntityDetail}
                 onSelectIp={openIpDetail}
               />

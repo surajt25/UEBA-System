@@ -101,6 +101,7 @@ def create_app(
         db_path=db_path,
         checkpoint_db_path=cp_path,
         identity_vault=identity_vault,
+        hmac_key=resolved_hmac,
     )
     analysis_runner = AnalysisRunner(
         analytics_db_path=db_path,

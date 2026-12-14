@@ -406,3 +406,132 @@ export interface AnomalyEvidenceResponse {
   next_search_after: string | null;
   events: AnomalyEvidenceEvent[];
 }
+
+export type BehavioralActivityCategory =
+  | "new_process_execution"
+  | "new_host_access"
+  | "off_shift_activity"
+  | "failed_authentication"
+  | "reconnaissance_discovery";
+
+export interface MitreAttackInfo {
+  tactic?: string;
+  technique_id?: string;
+  technique_name?: string;
+  [key: string]: unknown;
+}
+
+export interface BehavioralActivityItem {
+  anomaly_id: string;
+  detector_type: string;
+  anomaly_type: string;
+  category: BehavioralActivityCategory;
+  category_label: string;
+  source_id: string;
+  entity_type: string;
+  entity_key_hash: string;
+  display_label?: string;
+  window_start: string;
+  window_end: string;
+  severity: Severity;
+  score: number;
+  confidence: number;
+  reason: string;
+  feature_deviations: Record<string, Record<string, unknown>>;
+  baseline_comparison: Record<string, unknown>;
+  mitre_attack?: MitreAttackInfo | null;
+  aggregation_completeness?: Record<string, unknown>;
+  detected_at: string;
+}
+
+export interface BehavioralActivitySummary {
+  total_matching: number;
+  by_category: Record<
+    BehavioralActivityCategory,
+    {
+      label: string;
+      count: number;
+    }
+  >;
+  by_severity: Record<Severity, number>;
+}
+
+export interface BehavioralActivityTimelinePoint {
+  bucket_start: string;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  informational: number;
+  total: number;
+}
+
+export interface BehavioralActivityListResponse {
+  activities: BehavioralActivityItem[];
+  count: number;
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  pagination: {
+    limit: number;
+    offset: number;
+    total: number;
+    returned: number;
+    has_more: boolean;
+  };
+  summaries: BehavioralActivitySummary;
+  timeline?: BehavioralActivityTimelinePoint[];
+  timeline_bucket_minutes?: number;
+}
+
+export interface BehavioralActivityWindowSummary {
+  window_minutes: number;
+  event_count: number;
+  counters: Record<string, number>;
+  distinct_counts: Record<string, number>;
+  aggregation_origin: string;
+}
+
+export interface BehavioralActivityEntityContext {
+  entity_key_hash: string;
+  entity_type: string;
+  classifications: string[];
+  risk_score: number | null;
+  risk_level: string | null;
+}
+
+export interface BehavioralActivityRelatedAlert {
+  alert_id: string;
+  title: string;
+  severity: Severity;
+  status: AlertStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BehavioralActivityDetail extends BehavioralActivityItem {
+  finding_key?: string | null;
+  first_detected_at?: string | null;
+  score_updated_at?: string | null;
+  window_summary: BehavioralActivityWindowSummary | null;
+  entity_context: BehavioralActivityEntityContext;
+  related_alerts: BehavioralActivityRelatedAlert[];
+}
+
+export interface BehavioralActivityQueryParams {
+  category?: BehavioralActivityCategory;
+  anomaly_type?: string;
+  severity?: Severity;
+  source_id?: string;
+  entity_type?: string;
+  user?: string;
+  ip?: string;
+  host?: string;
+  search?: string;
+  start_time?: string;
+  end_time?: string;
+  bucket_minutes?: number;
+  limit?: number;
+  offset?: number;
+}

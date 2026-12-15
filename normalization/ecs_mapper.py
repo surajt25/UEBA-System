@@ -89,6 +89,19 @@ class NormalizedEvent:
     dns_question_type: Optional[str] = None
     dns_response_code: Optional[str] = None
 
+    # Web / IIS Error
+    http_status_code: Optional[int] = None
+    http_substatus_code: Optional[int] = None
+    http_request_method: Optional[str] = None
+    url_path: Optional[str] = None
+    error_code: Optional[str] = None
+
+    # Syslog
+    syslog_facility: Optional[str] = None
+    syslog_facility_code: Optional[int] = None
+    syslog_severity: Optional[str] = None
+    syslog_severity_code: Optional[int] = None
+
     @property
     def qualified_user(self) -> Optional[str]:
         if not self.user_name:
@@ -206,6 +219,52 @@ class NormalizedEvent:
                 doc["dns"]["question"] = q
             if self.dns_response_code:
                 doc["dns"]["response_code"] = self.dns_response_code
+
+        if (
+            self.http_status_code is not None
+            or self.http_substatus_code is not None
+            or self.http_request_method
+        ):
+            http_doc: dict[str, Any] = {}
+            if self.http_request_method:
+                http_doc["request"] = {"method": self.http_request_method}
+            if self.http_status_code is not None or self.http_substatus_code is not None:
+                resp_doc: dict[str, Any] = {}
+                if self.http_status_code is not None:
+                    resp_doc["status_code"] = self.http_status_code
+                if self.http_substatus_code is not None:
+                    resp_doc["substatus"] = self.http_substatus_code
+                http_doc["response"] = resp_doc
+            doc["http"] = http_doc
+
+        if self.url_path:
+            doc["url"] = {"path": self.url_path}
+
+        if self.error_code:
+            doc["error"] = {"code": self.error_code}
+
+        if (
+            self.syslog_facility
+            or self.syslog_facility_code is not None
+            or self.syslog_severity
+            or self.syslog_severity_code is not None
+        ):
+            syslog_doc: dict[str, Any] = {}
+            if self.syslog_facility or self.syslog_facility_code is not None:
+                fac: dict[str, Any] = {}
+                if self.syslog_facility:
+                    fac["name"] = self.syslog_facility
+                if self.syslog_facility_code is not None:
+                    fac["code"] = self.syslog_facility_code
+                syslog_doc["facility"] = fac
+            if self.syslog_severity or self.syslog_severity_code is not None:
+                sev: dict[str, Any] = {}
+                if self.syslog_severity:
+                    sev["name"] = self.syslog_severity
+                if self.syslog_severity_code is not None:
+                    sev["code"] = self.syslog_severity_code
+                syslog_doc["severity"] = sev
+            doc["log"] = {"syslog": syslog_doc}
 
         return doc
 
@@ -626,10 +685,174 @@ class PowerShellAdapter(BaseECSAdapter):
         )
 
 
+def _sanitize_url_path(raw: Any) -> Optional[str]:
+    """Extract a sanitized URL path, stripping query strings, fragments, and control chars."""
+
+    text = normalize_text(raw)
+    if not text:
+        return None
+    # Strip scheme/host if a full URL was provided
+    if "://" in text:
+        after_scheme = text.split("://", 1)[1]
+        slash_idx = after_scheme.find("/")
+        text = after_scheme[slash_idx:] if slash_idx != -1 else "/"
+    # Strip query strings and fragments to avoid leaking tokens/credentials
+    text = text.split("?", 1)[0].split("#", 1)[0].strip()
+    if not text:
+        return None
+    if not text.startswith("/"):
+        text = "/" + text
+    return text[:256]
+
+
+class IISErrorAdapter(BaseECSAdapter):
+    """Adapter for `logs-iis.error-default` without retaining raw message payloads."""
+
+    def map_event(
+        self,
+        source_id: str,
+        data_stream: str,
+        document_id: str,
+        raw_source: dict[str, Any],
+    ) -> NormalizedEvent:
+        base = super().map_event(source_id, data_stream, document_id, raw_source)
+        event_category = base.event_category or ("web",)
+
+        source_ip = (
+            base.source_ip
+            or normalize_ip(_get_nested(raw_source, "client", "ip"))
+            or normalize_ip(_get_nested(raw_source, "iis", "error", "client_ip"))
+        )
+        http_status = parse_int(
+            _get_nested(raw_source, "http", "response", "status_code")
+            if _get_nested(raw_source, "http", "response", "status_code") is not None
+            else _get_nested(raw_source, "iis", "error", "status"),
+            100,
+            599,
+        )
+        http_substatus = parse_int(
+            _get_nested(raw_source, "http", "response", "substatus")
+            if _get_nested(raw_source, "http", "response", "substatus") is not None
+            else _get_nested(raw_source, "iis", "error", "substatus"),
+            0,
+            999,
+        )
+        raw_method = normalize_text(_get_nested(raw_source, "http", "request", "method"))
+        http_method = raw_method.upper()[:16] if raw_method and raw_method.isalpha() else None
+        url_path = _sanitize_url_path(
+            _get_nested(raw_source, "url", "path")
+            or _get_nested(raw_source, "url", "original")
+            or _get_nested(raw_source, "iis", "error", "url")
+        )
+        error_code = normalize_lower(
+            _get_nested(raw_source, "error", "code")
+            or _get_nested(raw_source, "iis", "error", "reason")
+        )
+        if error_code:
+            error_code = error_code[:64]
+
+        return NormalizedEvent(
+            source_id=base.source_id,
+            data_stream=base.data_stream,
+            document_id=base.document_id,
+            timestamp=base.timestamp,
+            event_code=base.event_code,
+            event_category=event_category,
+            event_type=base.event_type,
+            event_action=base.event_action,
+            event_outcome=base.event_outcome or ("failure" if http_status and http_status >= 400 else None),
+            user_name=base.user_name,
+            user_domain=base.user_domain,
+            user_id=base.user_id,
+            host_name=base.host_name,
+            host_id=base.host_id,
+            host_os_family=base.host_os_family or "windows",
+            agent_id=base.agent_id,
+            source_ip=source_ip,
+            source_port=base.source_port,
+            destination_ip=base.destination_ip,
+            destination_port=base.destination_port,
+            network_protocol=base.network_protocol,
+            http_status_code=http_status,
+            http_substatus_code=http_substatus,
+            http_request_method=http_method,
+            url_path=url_path,
+            error_code=error_code,
+        )
+
+
+class SyslogAdapter(BaseECSAdapter):
+    """Adapter for `logs-generic.syslog-default` without retaining raw syslog messages."""
+
+    def map_event(
+        self,
+        source_id: str,
+        data_stream: str,
+        document_id: str,
+        raw_source: dict[str, Any],
+    ) -> NormalizedEvent:
+        base = super().map_event(source_id, data_stream, document_id, raw_source)
+        event_category = base.event_category or ("host",)
+
+        facility_name = normalize_lower(_get_nested(raw_source, "log", "syslog", "facility", "name"))
+        facility_code = parse_int(_get_nested(raw_source, "log", "syslog", "facility", "code"), 0, 23)
+        severity_name = normalize_lower(
+            _get_nested(raw_source, "log", "syslog", "severity", "name")
+            or _get_nested(raw_source, "log", "level")
+        )
+        severity_code = parse_int(_get_nested(raw_source, "log", "syslog", "severity", "code"), 0, 7)
+
+        process_name = base.process_name or normalize_lower(
+            _get_nested(raw_source, "log", "syslog", "appname")
+        )
+        process_pid = (
+            base.process_pid
+            if base.process_pid is not None
+            else parse_int(_get_nested(raw_source, "log", "syslog", "procid"), 0)
+        )
+
+        return NormalizedEvent(
+            source_id=base.source_id,
+            data_stream=base.data_stream,
+            document_id=base.document_id,
+            timestamp=base.timestamp,
+            event_code=base.event_code,
+            event_category=event_category,
+            event_type=base.event_type,
+            event_action=base.event_action,
+            event_outcome=base.event_outcome,
+            user_name=base.user_name,
+            user_domain=base.user_domain,
+            user_id=base.user_id,
+            host_name=base.host_name,
+            host_id=base.host_id,
+            host_os_family=base.host_os_family,
+            agent_id=base.agent_id,
+            source_ip=base.source_ip,
+            source_port=base.source_port,
+            destination_ip=base.destination_ip,
+            destination_port=base.destination_port,
+            network_protocol=base.network_protocol,
+            process_name=process_name,
+            process_pid=process_pid,
+            process_executable=base.process_executable,
+            process_command_line=base.process_command_line,
+            process_parent_name=base.process_parent_name,
+            process_parent_pid=base.process_parent_pid,
+            process_parent_executable=base.process_parent_executable,
+            syslog_facility=facility_name,
+            syslog_facility_code=facility_code,
+            syslog_severity=severity_name,
+            syslog_severity_code=severity_code,
+        )
+
+
 ADAPTER_REGISTRY: dict[str, BaseECSAdapter] = {
     "authentication": WindowsSecurityAdapter(),
     "sysmon_windows": SysmonWindowsAdapter(),
     "powershell": PowerShellAdapter(),
+    "iis_error": IISErrorAdapter(),
+    "generic_syslog": SyslogAdapter(),
 }
 
 _DEFAULT_ADAPTER = BaseECSAdapter()

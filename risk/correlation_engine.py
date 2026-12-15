@@ -666,30 +666,50 @@ class CorrelationEngine:
         global_max_dt = max(e[1] for e in all_entries) + validity
 
         # 2. Gather time-bounded relationship intervals and authentication sessions
+        rel_bucket_limit = 10000
+        auth_session_limit = 5000
         raw_rel_records: list[Any] = []
         if relationships is not None:
             raw_rel_records.extend(relationships)
         if relationship_engine is not None:
             if hasattr(relationship_engine, "query_relationship_buckets"):
-                raw_rel_records.extend(
-                    relationship_engine.query_relationship_buckets(
-                        global_min_dt,
-                        global_max_dt,
-                        limit=10000,
-                    )
+                queried_buckets = relationship_engine.query_relationship_buckets(
+                    global_min_dt,
+                    global_max_dt,
+                    limit=rel_bucket_limit,
                 )
+                if len(queried_buckets) >= rel_bucket_limit:
+                    logger.warning(
+                        "Cross-entity relationship bucket query reached limit=%d for [%s, %s]; results may be truncated.",
+                        rel_bucket_limit,
+                        global_min_dt.isoformat(),
+                        global_max_dt.isoformat(),
+                    )
+                    self.last_truncation_warnings["cross_entity_relationship_buckets"] = len(queried_buckets)
+                else:
+                    self.last_truncation_warnings.pop("cross_entity_relationship_buckets", None)
+                raw_rel_records.extend(queried_buckets)
 
         raw_sessions: list[dict[str, Any]] = []
         if authentication_sessions is not None:
             raw_sessions.extend(authentication_sessions)
         elif relationship_engine is not None and hasattr(relationship_engine, "query_authentication_sessions"):
-            raw_sessions.extend(
-                relationship_engine.query_authentication_sessions(
-                    global_min_dt,
-                    global_max_dt,
-                    limit=5000,
-                )
+            queried_sessions = relationship_engine.query_authentication_sessions(
+                global_min_dt,
+                global_max_dt,
+                limit=auth_session_limit,
             )
+            if len(queried_sessions) >= auth_session_limit:
+                logger.warning(
+                    "Cross-entity authentication session query reached limit=%d for [%s, %s]; results may be truncated.",
+                    auth_session_limit,
+                    global_min_dt.isoformat(),
+                    global_max_dt.isoformat(),
+                )
+                self.last_truncation_warnings["cross_entity_authentication_sessions"] = len(queried_sessions)
+            else:
+                self.last_truncation_warnings.pop("cross_entity_authentication_sessions", None)
+            raw_sessions.extend(queried_sessions)
 
         # Normalized relation intervals:
         # tuple(ent_a, ent_b, relation_type, confidence, start_dt, end_dt, occurrence_count, source_id)

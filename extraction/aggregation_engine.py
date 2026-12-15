@@ -1228,6 +1228,7 @@ class AggregationEngine:
                     user_sub["peer_hosts"] = {"terms": {"field": roles["host"], "size": 100}}
                 if roles.get("source_ip"):
                     user_sub["uniq_ips"] = {"cardinality": {"field": roles["source_ip"]}}
+                    user_sub["peer_src_ips"] = {"terms": {"field": roles["source_ip"], "size": 50}}
 
                 dimension_tasks.append((
                     "user",
@@ -1278,6 +1279,7 @@ class AggregationEngine:
                     host_sub["uniq_users"] = {"cardinality": {"field": roles["user"]}}
                 if roles.get("source_ip"):
                     host_sub["uniq_ips"] = {"cardinality": {"field": roles["source_ip"]}}
+                    host_sub["peer_src_ips"] = {"terms": {"field": roles["source_ip"], "size": 50}}
                 dimension_tasks.append((
                     "host",
                     roles["host"],
@@ -1337,6 +1339,9 @@ class AggregationEngine:
                 }
                 if roles.get("destination_ip"):
                     fw_host_sub["uniq_dst_ips"] = {"cardinality": {"field": roles["destination_ip"]}}
+                    fw_host_sub["peer_dst_ips"] = {"terms": {"field": roles["destination_ip"], "size": 50}}
+                if roles.get("source_ip"):
+                    fw_host_sub["peer_src_ips"] = {"terms": {"field": roles["source_ip"], "size": 50}}
                 dimension_tasks.append((
                     "host",
                     roles["host"],
@@ -1390,6 +1395,10 @@ class AggregationEngine:
                     "iis_network",
                 ))
             if roles.get("host"):
+                iis_host_sub: dict[str, Any] = {}
+                if roles.get("source_ip"):
+                    iis_host_sub["uniq_ips"] = {"cardinality": {"field": roles["source_ip"]}}
+                    iis_host_sub["peer_src_ips"] = {"terms": {"field": roles["source_ip"], "size": 50}}
                 dimension_tasks.append((
                     "host",
                     roles["host"],
@@ -1397,7 +1406,7 @@ class AggregationEngine:
                         {"bucket": {"date_histogram": {"field": "@timestamp", "fixed_interval": interval_str}}},
                         {"entity": {"terms": {"field": roles["host"]}}},
                     ],
-                    {"uniq_ips": {"cardinality": {"field": roles["source_ip"]}}} if roles.get("source_ip") else {},
+                    iis_host_sub,
                     None,
                     "iis_host",
                 ))
@@ -1990,6 +1999,22 @@ class AggregationEngine:
                                     "confidence": "contextual",
                                     "hit_count": max(1, int(ib.get("doc_count", 1))),
                                 })
+                        elif dim_type == "host":
+                            for ib in ((b.get("peer_src_ips") or {}).get("buckets")) or []:
+                                norm_sip = normalize_ip(str(ib.get("key") or ""))
+                                if not norm_sip:
+                                    continue
+                                bucketed_edges.append({
+                                    "source_entity_type": fine_type,
+                                    "source_entity_hash": ent_hash,
+                                    "relation_type": "connected_to_ip",
+                                    "target_entity_type": "network_endpoint",
+                                    "target_entity_hash": self.feature_store.hash_identifier(norm_sip, "entity"),
+                                    "source_id": source_id,
+                                    "bucket_start": win_start,
+                                    "confidence": "contextual",
+                                    "hit_count": max(1, int(ib.get("doc_count", 1))),
+                                })
 
                 elif source_id == "firewall":
                     fw_allow = int((b.get("fw_allow") or {}).get("doc_count", 0))
@@ -2034,6 +2059,44 @@ class AggregationEngine:
                         d_cnt = int((b.get("uniq_dst_ips") or {}).get("value", 0))
                         if d_cnt > 0:
                             distinct_counts["unique_destination_ips"] = d_cnt
+                        if dim_type == "host":
+                            seen_dst_ips: list[str] = []
+                            for db in _extract_nested_terms_buckets(b.get("peer_dst_ips")):
+                                norm_dip = normalize_ip(str(db.get("key") or ""))
+                                if not norm_dip:
+                                    continue
+                                if norm_dip not in seen_dst_ips:
+                                    seen_dst_ips.append(norm_dip)
+                                bucketed_edges.append({
+                                    "source_entity_type": fine_type,
+                                    "source_entity_hash": ent_hash,
+                                    "relation_type": "connected_to_ip",
+                                    "target_entity_type": "network_endpoint",
+                                    "target_entity_hash": self.feature_store.hash_identifier(norm_dip, "entity"),
+                                    "source_id": source_id,
+                                    "bucket_start": win_start,
+                                    "confidence": "direct",
+                                    "hit_count": max(1, int(db.get("doc_count", 1))),
+                                })
+                            if seen_dst_ips:
+                                distinct_sets["unique_destination_ips"] = seen_dst_ips
+                                if distinct_counts.get("unique_destination_ips", 0) == 0:
+                                    distinct_counts["unique_destination_ips"] = len(seen_dst_ips)
+                            for sb in _extract_nested_terms_buckets(b.get("peer_src_ips")):
+                                norm_sip = normalize_ip(str(sb.get("key") or ""))
+                                if not norm_sip:
+                                    continue
+                                bucketed_edges.append({
+                                    "source_entity_type": fine_type,
+                                    "source_entity_hash": ent_hash,
+                                    "relation_type": "connected_to_ip",
+                                    "target_entity_type": "network_endpoint",
+                                    "target_entity_hash": self.feature_store.hash_identifier(norm_sip, "entity"),
+                                    "source_id": source_id,
+                                    "bucket_start": win_start,
+                                    "confidence": "contextual",
+                                    "hit_count": max(1, int(sb.get("doc_count", 1))),
+                                })
 
                 elif source_id == "iis_access":
                     total_bytes = float((b.get("total_bytes") or {}).get("value", 0.0) or 0.0)
@@ -2048,6 +2111,22 @@ class AggregationEngine:
                         val = int((b.get(m_key) or {}).get("value", 0))
                         if val > 0:
                             distinct_counts[out_key] = val
+                    if dim_type == "host":
+                        for ib in _extract_nested_terms_buckets(b.get("peer_src_ips")):
+                            norm_sip = normalize_ip(str(ib.get("key") or ""))
+                            if not norm_sip:
+                                continue
+                            bucketed_edges.append({
+                                "source_entity_type": fine_type,
+                                "source_entity_hash": ent_hash,
+                                "relation_type": "connected_to_ip",
+                                "target_entity_type": "network_endpoint",
+                                "target_entity_hash": self.feature_store.hash_identifier(norm_sip, "entity"),
+                                "source_id": source_id,
+                                "bucket_start": win_start,
+                                "confidence": "contextual",
+                                "hit_count": max(1, int(ib.get("doc_count", 1))),
+                            })
 
                 else:
                     is_ps_source = source_id == "powershell"
@@ -2183,6 +2262,22 @@ class AggregationEngine:
                                     "source_entity_type": fine_type,
                                     "source_entity_hash": ent_hash,
                                     "relation_type": "observed_from_ip",
+                                    "target_entity_type": "network_endpoint",
+                                    "target_entity_hash": self.feature_store.hash_identifier(norm_sip, "entity"),
+                                    "source_id": source_id,
+                                    "bucket_start": win_start,
+                                    "confidence": "contextual",
+                                    "hit_count": max(1, int(ib.get("doc_count", 1))),
+                                })
+                        elif dim_type == "host":
+                            for ib in ((b.get("peer_src_ips") or {}).get("buckets")) or []:
+                                norm_sip = normalize_ip(str(ib.get("key") or ""))
+                                if not norm_sip:
+                                    continue
+                                bucketed_edges.append({
+                                    "source_entity_type": fine_type,
+                                    "source_entity_hash": ent_hash,
+                                    "relation_type": "connected_to_ip",
                                     "target_entity_type": "network_endpoint",
                                     "target_entity_hash": self.feature_store.hash_identifier(norm_sip, "entity"),
                                     "source_id": source_id,
@@ -2530,11 +2625,15 @@ class AggregationEngine:
                     ))
                 if dim_type == "user" and task_tag == "auth_4672_subject" and "peer_domains" in b:
                     terms_checks.append(("peer_domains", b.get("peer_domains"), 5, ("peer_domains",), None))
-                if dim_type == "user" and "peer_src_ips" in b:
-                    terms_checks.append(("peer_src_ips", b.get("peer_src_ips"), 100, ("observed_from_ip",), None))
+                if "peer_src_ips" in b:
+                    if dim_type == "user":
+                        terms_checks.append(("peer_src_ips", b.get("peer_src_ips"), 50 if source_id == "authentication" else 100, ("observed_from_ip",), None))
+                    elif dim_type == "host":
+                        terms_checks.append(("peer_src_ips", b.get("peer_src_ips"), 50, ("connected_to_ip",), None))
                 if "peer_dst_ips" in b:
                     dst_dims = ("unique_destination_ips", "connected_to_ip") if dim_type == "host" else ("unique_destination_ips",)
-                    terms_checks.append(("peer_dst_ips", b.get("peer_dst_ips"), 100, dst_dims, distinct_counts.get("unique_destination_ips")))
+                    dst_sz = 50 if source_id == "firewall" else 100
+                    terms_checks.append(("peer_dst_ips", b.get("peer_dst_ips"), dst_sz, dst_dims, distinct_counts.get("unique_destination_ips")))
                 if "peer_ports" in b:
                     terms_checks.append(("peer_ports", b.get("peer_ports"), 100, ("unique_destination_ports",), distinct_counts.get("unique_destination_ports")))
                 if "peer_files" in b and counters.get("file_events", 0) > 0:

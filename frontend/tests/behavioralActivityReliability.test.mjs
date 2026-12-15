@@ -8,6 +8,7 @@ import {
   CANONICAL_QUALITY_STATUSES,
   clampPageForTotal,
   createBehavioralPoller,
+  parseCustomUtcBounds,
   resolveCoverageReasonPresentation,
   resolveDataQualityPresentation,
   resolveDynamicTimeRange,
@@ -332,12 +333,38 @@ test("12. BehavioralActivityPanel & API client wire quality_status, summary stri
   // client.ts passes quality_status query parameter
   assert.match(clientSrc, /if \(params\.quality_status\) qs\.set\("quality_status", params\.quality_status\)/);
 
-  // Strip sits after 5 category cards and before Activity Trend chart
+  // Redesigned layout order: Global Filters -> Auto-Refresh -> Category Cards -> Data Quality Summary -> Feed -> Charts
+  const globalFiltersIdx = panelSrc.indexOf("<TimeRangeSelector");
+  const autoRefreshIdx = panelSrc.indexOf("<span>Auto-Refresh</span>");
   const categoryIdx = panelSrc.indexOf("CATEGORY_CARDS.map");
   const qualityStripIdx = panelSrc.indexOf('aria-label="Data Quality Summary"');
-  const trendChartIdx = panelSrc.indexOf("Activity Trend");
-  assert.ok(categoryIdx !== -1 && qualityStripIdx !== -1 && trendChartIdx !== -1);
-  assert.ok(categoryIdx < qualityStripIdx && qualityStripIdx < trendChartIdx);
+  const feedIdx = panelSrc.indexOf('title="Behavioral Activity Feed"');
+  const trendChartIdx = panelSrc.indexOf('title="Behavioral Activity Trend (UTC)"');
+  const catDistIdx = panelSrc.indexOf('title="Category Distribution"');
+  const sevDistIdx = panelSrc.indexOf('title="Severity Distribution"');
+  assert.ok(
+    globalFiltersIdx !== -1 &&
+      autoRefreshIdx !== -1 &&
+      categoryIdx !== -1 &&
+      qualityStripIdx !== -1 &&
+      feedIdx !== -1 &&
+      trendChartIdx !== -1 &&
+      catDistIdx !== -1 &&
+      sevDistIdx !== -1
+  );
+  assert.ok(
+    globalFiltersIdx < autoRefreshIdx &&
+      autoRefreshIdx < categoryIdx &&
+      categoryIdx < qualityStripIdx &&
+      qualityStripIdx < feedIdx &&
+      feedIdx < trendChartIdx &&
+      trendChartIdx < catDistIdx &&
+      catDistIdx < sevDistIdx
+  );
+
+  // Quality filter lives inside TimeRangeSelector extraControls (Global Filters Row), not in the feed toolbar
+  assert.ok(panelSrc.indexOf('aria-label="Filter by data quality"') < autoRefreshIdx);
+  assert.match(panelSrc, /defaultTimeRange\("30d"\)/);
 
   // Filter select & state synchronization
   assert.match(panelSrc, /aria-label="Filter by data quality"/);
@@ -363,4 +390,89 @@ test("13. Poller preserves quality_status parameter across retries and aborts cl
   assert.equal(seenParams.length, 1);
   assert.equal(seenParams[0].quality_status, "partial");
   assert.equal(seenParams[0].aborted, false);
+});
+
+test("14. 90-day range, All Stored History, and Custom UTC half-open calendar bounds", () => {
+  const refNow = new Date("2026-12-15T12:00:00.000Z");
+
+  // 90-day calculation
+  const r90 = resolveDynamicTimeRange(
+    { preset: "90d", customStart: "", customEnd: "", resolution: "auto" },
+    refNow
+  );
+  assert.equal(r90.valid, true);
+  assert.equal(r90.label, "Last 90 Days");
+  assert.equal(r90.end_time, "2026-12-15T12:00:00.000Z");
+  assert.equal(r90.start_time, new Date(refNow.getTime() - 90 * 24 * 60 * 60 * 1000).toISOString());
+
+  // All Stored History preserves unbounded query
+  const rAll = resolveDynamicTimeRange(
+    { preset: "all", customStart: "", customEnd: "", resolution: "auto" },
+    refNow
+  );
+  assert.equal(rAll.valid, true);
+  assert.equal(rAll.start_time, undefined);
+  assert.equal(rAll.end_time, undefined);
+
+  // Calendar date-only UTC half-open [start_date 00:00:00Z, day_after_end_date 00:00:00Z)
+  const singleDay = parseCustomUtcBounds("2026-12-01", "2026-12-01");
+  assert.equal(singleDay.valid, true);
+  assert.equal(singleDay.startIso, "2026-12-01T00:00:00.000Z");
+  assert.equal(singleDay.endIso, "2026-12-02T00:00:00.000Z");
+  assert.equal(singleDay.spanHours, 24);
+
+  const multiDay = resolveDynamicTimeRange(
+    { preset: "custom", customStart: "2026-09-16", customEnd: "2026-12-15", resolution: "auto" },
+    refNow
+  );
+  assert.equal(multiDay.valid, true);
+  assert.equal(multiDay.start_time, "2026-09-16T00:00:00.000Z");
+  assert.equal(multiDay.end_time, "2026-12-16T00:00:00.000Z");
+
+  // Invalid custom range rejected (start > end)
+  const invalid = resolveDynamicTimeRange(
+    { preset: "custom", customStart: "2026-12-15", customEnd: "2026-12-01", resolution: "auto" },
+    refNow
+  );
+  assert.equal(invalid.valid, false);
+});
+
+test("15. TimeRangeSelector dropdown options, Apply/Cancel draft workflow, and shared component compatibility", () => {
+  const selectorPath = path.resolve(
+    import.meta.dirname,
+    "../src/components/TimeRangeSelector.tsx"
+  );
+  const selectorSrc = fs.readFileSync(selectorPath, "utf8");
+
+  // Exact 7 period options in order
+  const expectedLabels = [
+    "Last 24 Hours",
+    "Last 7 Days",
+    "Last 30 Days",
+    "Last 60 Days",
+    "Last 90 Days",
+    "All Stored History",
+    "Custom Range",
+  ];
+  const periodStart = selectorSrc.indexOf("export const PERIOD_OPTIONS");
+  let prevIdx = periodStart;
+  for (const label of expectedLabels) {
+    const idx = selectorSrc.indexOf(`label: "${label}"`, prevIdx);
+    assert.ok(idx > prevIdx, `Expected option "${label}" in exact order`);
+    prevIdx = idx;
+  }
+
+  // Default 30d + dropdown + Apply/Cancel draft controls
+  assert.match(selectorSrc, /defaultTimeRange\(preset: TimePreset = "30d"\)/);
+  assert.match(selectorSrc, /aria-label="Period \(UTC\)"/);
+  assert.match(selectorSrc, /type="date"/);
+  assert.match(selectorSrc, /handleApplyCustom/);
+  assert.match(selectorSrc, /handleCancelCustom/);
+
+  // Shared consumers remain intact without quality_status coupling
+  for (const file of ["EntityAnalyticsPanel.tsx", "IpAnalyticsPanel.tsx", "NetworkAndAuthPanel.tsx"]) {
+    const src = fs.readFileSync(path.resolve(import.meta.dirname, "../src/components", file), "utf8");
+    assert.match(src, /<TimeRangeSelector/);
+    assert.doesNotMatch(src, /qualityStatus|Filter by data quality/);
+  }
 });

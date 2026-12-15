@@ -251,6 +251,50 @@ export function resolveRemediationPresentation(
   };
 }
 
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function parseCustomUtcBounds(
+  customStart: string,
+  customEnd: string
+): { valid: true; startIso: string; endIso: string; spanHours: number; label: string } | { valid: false; error: string } {
+  const sRaw = (customStart || "").trim();
+  const eRaw = (customEnd || "").trim();
+  if (!sRaw || !eRaw) {
+    return { valid: false, error: "Select both Start Date and End Date (UTC)." };
+  }
+
+  const sIsDateOnly = DATE_ONLY_RE.test(sRaw);
+  const eIsDateOnly = DATE_ONLY_RE.test(eRaw);
+  const startIso = sIsDateOnly ? `${sRaw}T00:00:00.000Z` : `${sRaw}:00Z`;
+  const startMs = Date.parse(startIso);
+
+  let endMs: number;
+  if (eIsDateOnly) {
+    const endDayMs = Date.parse(`${eRaw}T00:00:00.000Z`);
+    endMs = Number.isFinite(endDayMs) ? endDayMs + 24 * 60 * 60 * 1000 : Number.NaN;
+  } else {
+    endMs = Date.parse(`${eRaw}:00Z`);
+  }
+
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs) {
+    return { valid: false, error: "Start date must be earlier than end date (UTC)." };
+  }
+
+  const endIso = new Date(endMs).toISOString();
+  const spanHours = (endMs - startMs) / (1000 * 60 * 60);
+  const label =
+    sIsDateOnly && eIsDateOnly
+      ? `${sRaw} → ${eRaw} UTC (half-open)`
+      : `${sRaw.replace("T", " ")} → ${eRaw.replace("T", " ")} UTC`;
+  return {
+    valid: true,
+    startIso: new Date(startMs).toISOString(),
+    endIso,
+    spanHours,
+    label,
+  };
+}
+
 export type ResolvedRangeResult =
   | { valid: true; start_time?: string; end_time?: string; label: string }
   | { valid: false; error: string };
@@ -263,36 +307,31 @@ export function resolveDynamicTimeRange(
     return { valid: true, label: "All Stored History" };
   }
   if (timeRange.preset === "custom") {
-    if (!timeRange.customStart || !timeRange.customEnd) {
-      return { valid: false, error: "Select both From (UTC) and To (UTC) timestamps." };
-    }
-    const startMs = Date.parse(`${timeRange.customStart}:00Z`);
-    const endMs = Date.parse(`${timeRange.customEnd}:00Z`);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs) {
-      return {
-        valid: false,
-        error: "Custom start time must be earlier than end time (UTC).",
-      };
+    const parsed = parseCustomUtcBounds(timeRange.customStart, timeRange.customEnd);
+    if (!parsed.valid) {
+      return { valid: false, error: parsed.error };
     }
     return {
       valid: true,
-      start_time: new Date(startMs).toISOString(),
-      end_time: new Date(endMs).toISOString(),
-      label: `${timeRange.customStart.replace("T", " ")} → ${timeRange.customEnd.replace("T", " ")} UTC`,
+      start_time: parsed.startIso,
+      end_time: parsed.endIso,
+      label: parsed.label,
     };
   }
 
-  const presetDays: Record<"24h" | "7d" | "30d" | "60d", number> = {
+  const presetDays: Record<"24h" | "7d" | "30d" | "60d" | "90d", number> = {
     "24h": 1,
     "7d": 7,
     "30d": 30,
     "60d": 60,
+    "90d": 90,
   };
-  const labels: Record<"24h" | "7d" | "30d" | "60d", string> = {
+  const labels: Record<"24h" | "7d" | "30d" | "60d" | "90d", string> = {
     "24h": "Last 24 Hours",
     "7d": "Last 7 Days",
     "30d": "Last 30 Days",
     "60d": "Last 60 Days",
+    "90d": "Last 90 Days",
   };
   const days = presetDays[timeRange.preset];
   const endDt = new Date(now);

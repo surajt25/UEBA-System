@@ -1,24 +1,27 @@
+import { useEffect, useState, type ReactNode } from "react";
 import { Calendar, Clock } from "lucide-react";
 import type { FeatureWindow } from "../types/ueba";
-import { INPUT_CLS, SELECT_CLS } from "./ui/Primitives";
+import { parseCustomUtcBounds } from "./behavioralActivityState";
+import { Button, INPUT_CLS, SELECT_CLS } from "./ui/Primitives";
 
-export type TimePreset = "24h" | "7d" | "30d" | "60d" | "all" | "custom";
+export type TimePreset = "24h" | "7d" | "30d" | "60d" | "90d" | "all" | "custom";
 export type ChartResolution = "auto" | "15" | "60" | "360" | "1440";
 
 export interface TimeRangeState {
   preset: TimePreset;
-  customStart: string; // YYYY-MM-DDTHH:mm (UTC)
-  customEnd: string;   // YYYY-MM-DDTHH:mm (UTC)
+  customStart: string; // YYYY-MM-DD or YYYY-MM-DDTHH:mm (UTC)
+  customEnd: string;   // YYYY-MM-DD or YYYY-MM-DDTHH:mm (UTC)
   resolution: ChartResolution;
 }
 
-export function defaultTimeRange(preset: TimePreset = "7d"): TimeRangeState {
+export function defaultTimeRange(preset: TimePreset = "30d"): TimeRangeState {
   const now = new Date();
-  const endStr = now.toISOString().slice(0, 16);
-  const startDt = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  const endStr = now.toISOString().slice(0, 10);
+  const days = preset === "24h" ? 1 : preset === "7d" ? 7 : preset === "60d" ? 60 : preset === "90d" ? 90 : 30;
+  const startDt = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
   return {
     preset,
-    customStart: startDt.toISOString().slice(0, 16),
+    customStart: startDt.toISOString().slice(0, 10),
     customEnd: endStr,
     resolution: "auto",
   };
@@ -38,23 +41,19 @@ export function resolveTimeRangeQuery(
     return { label: "All Stored History", spanHours: null, limit: 6000 };
   }
   if (range.preset === "custom") {
-    const startIso = range.customStart ? `${range.customStart}:00Z` : undefined;
-    const endIso = range.customEnd ? `${range.customEnd}:00Z` : undefined;
-    let spanHours: number | null = null;
-    if (startIso && endIso) {
-      const diffMs = Date.parse(endIso) - Date.parse(startIso);
-      if (Number.isFinite(diffMs) && diffMs > 0) {
-        spanHours = diffMs / (1000 * 60 * 60);
-      }
+    const parsed = parseCustomUtcBounds(range.customStart, range.customEnd);
+    if (parsed.valid) {
+      return {
+        start_time: parsed.startIso,
+        end_time: parsed.endIso,
+        label: parsed.label,
+        spanHours: parsed.spanHours,
+        limit: 6000,
+      };
     }
     return {
-      start_time: startIso,
-      end_time: endIso,
-      label:
-        range.customStart && range.customEnd
-          ? `${range.customStart.replace("T", " ")} → ${range.customEnd.replace("T", " ")} UTC`
-          : "Custom Range (UTC)",
-      spanHours,
+      label: "Custom Range (UTC)",
+      spanHours: null,
       limit: 6000,
     };
   }
@@ -64,6 +63,7 @@ export function resolveTimeRangeQuery(
     "7d": 7,
     "30d": 30,
     "60d": 60,
+    "90d": 90,
   };
   const days = presetDays[range.preset];
   const endDt = new Date(referenceNow);
@@ -73,6 +73,7 @@ export function resolveTimeRangeQuery(
     "7d": "Last 7 Days",
     "30d": "Last 30 Days",
     "60d": "Last 60 Days",
+    "90d": "Last 90 Days",
   };
   return {
     start_time: startDt.toISOString(),
@@ -186,16 +187,18 @@ interface TimeRangeSelectorProps {
   sources?: string[];
   selectedSource?: string;
   onSourceChange?: (sourceId: string) => void;
+  extraControls?: ReactNode;
   summaryText?: string;
 }
 
-const PRESETS: Array<{ id: TimePreset; label: string }> = [
-  { id: "24h", label: "24h" },
-  { id: "7d", label: "7d" },
-  { id: "30d", label: "30d" },
-  { id: "60d", label: "60d" },
-  { id: "all", label: "All Stored" },
-  { id: "custom", label: "Custom" },
+export const PERIOD_OPTIONS: Array<{ id: TimePreset; label: string }> = [
+  { id: "24h", label: "Last 24 Hours" },
+  { id: "7d", label: "Last 7 Days" },
+  { id: "30d", label: "Last 30 Days" },
+  { id: "60d", label: "Last 60 Days" },
+  { id: "90d", label: "Last 90 Days" },
+  { id: "all", label: "All Stored History" },
+  { id: "custom", label: "Custom Range" },
 ];
 
 export function TimeRangeSelector({
@@ -205,35 +208,93 @@ export function TimeRangeSelector({
   sources,
   selectedSource = "",
   onSourceChange,
+  extraControls,
   summaryText,
 }: TimeRangeSelectorProps) {
+  const [customOpen, setCustomOpen] = useState(false);
+  const [draftStart, setDraftStart] = useState(() => value.customStart.slice(0, 10));
+  const [draftEnd, setDraftEnd] = useState(() => value.customEnd.slice(0, 10));
+  const [draftError, setDraftError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraftStart(value.customStart.slice(0, 10));
+    setDraftEnd(value.customEnd.slice(0, 10));
+  }, [value.customStart, value.customEnd]);
+
+  function handlePeriodSelect(nextPreset: TimePreset) {
+    if (nextPreset === "custom") {
+      setDraftStart(value.customStart.slice(0, 10));
+      setDraftEnd(value.customEnd.slice(0, 10));
+      setDraftError(null);
+      setCustomOpen(true);
+      return;
+    }
+    setCustomOpen(false);
+    setDraftError(null);
+    onChange({ ...value, preset: nextPreset });
+  }
+
+  function handleApplyCustom() {
+    const parsed = parseCustomUtcBounds(draftStart, draftEnd);
+    if (!parsed.valid) {
+      setDraftError(parsed.error);
+      return;
+    }
+    setDraftError(null);
+    setCustomOpen(false);
+    onChange({
+      ...value,
+      preset: "custom",
+      customStart: draftStart,
+      customEnd: draftEnd,
+    });
+  }
+
+  function handleCancelCustom() {
+    setDraftStart(value.customStart.slice(0, 10));
+    setDraftEnd(value.customEnd.slice(0, 10));
+    setDraftError(null);
+    setCustomOpen(false);
+  }
+
+  const selectValue: TimePreset = customOpen ? "custom" : value.preset;
+
   return (
     <div className="px-3.5 py-2.5 rounded-md bg-[#151B23] border border-[#28313D] space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1">
-          <span className="inline-flex items-center gap-1.5 text-[11px] text-[#929EAD] mr-1.5 font-medium">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-[#929EAD] font-medium">
             <Calendar className="w-3.5 h-3.5 text-[#5B9E9A]" />
-            Period (UTC)
-          </span>
-          <div className="inline-flex rounded bg-[#0D1117] border border-[#28313D] p-0.5">
-            {PRESETS.map((p) => {
-              const active = value.preset === p.id;
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => onChange({ ...value, preset: p.id })}
-                  className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-[#5B9E9A] ${
-                    active
-                      ? "bg-[#1A222C] text-[#5B9E9A] border border-[#28313D]"
-                      : "text-[#929EAD] hover:text-[#E2E8F0] border border-transparent"
-                  }`}
-                >
+            <span>Period (UTC)</span>
+            <select
+              aria-label="Period (UTC)"
+              value={selectValue}
+              onChange={(e) => handlePeriodSelect(e.target.value as TimePreset)}
+              className={SELECT_CLS}
+            >
+              {PERIOD_OPTIONS.map((p) => (
+                <option key={p.id} value={p.id}>
                   {p.label}
-                </button>
-              );
-            })}
-          </div>
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {value.preset === "custom" && !customOpen && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              onClick={() => {
+                setDraftStart(value.customStart.slice(0, 10));
+                setDraftEnd(value.customEnd.slice(0, 10));
+                setDraftError(null);
+                setCustomOpen(true);
+              }}
+            >
+              Edit Dates
+            </Button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -252,6 +313,7 @@ export function TimeRangeSelector({
               ))}
             </select>
           )}
+          {extraControls}
           {showResolution && (
             <label className="inline-flex items-center gap-1.5 text-[11px] text-[#929EAD]">
               <Clock className="w-3.5 h-3.5 text-[#687586]" />
@@ -275,26 +337,50 @@ export function TimeRangeSelector({
         </div>
       </div>
 
-      {value.preset === "custom" && (
-        <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-[#28313D] text-xs">
-          <label className="flex items-center gap-1.5 text-[#929EAD]">
-            <span className="text-[11px]">From (UTC)</span>
+      {customOpen && (
+        <div
+          className="flex flex-wrap items-end gap-3 pt-2 border-t border-[#28313D] text-xs"
+          aria-label="Custom UTC Date Range"
+        >
+          <label className="flex flex-col gap-1 text-[#929EAD]">
+            <span className="text-[11px]">Start Date (UTC)</span>
             <input
-              type="datetime-local"
-              value={value.customStart}
-              onChange={(e) => onChange({ ...value, customStart: e.target.value })}
+              type="date"
+              aria-label="Start Date (UTC)"
+              value={draftStart}
+              onChange={(e) => {
+                setDraftStart(e.target.value);
+                setDraftError(null);
+              }}
               className={INPUT_CLS}
             />
           </label>
-          <label className="flex items-center gap-1.5 text-[#929EAD]">
-            <span className="text-[11px]">To (UTC)</span>
+          <label className="flex flex-col gap-1 text-[#929EAD]">
+            <span className="text-[11px]">End Date (UTC)</span>
             <input
-              type="datetime-local"
-              value={value.customEnd}
-              onChange={(e) => onChange({ ...value, customEnd: e.target.value })}
+              type="date"
+              aria-label="End Date (UTC)"
+              value={draftEnd}
+              onChange={(e) => {
+                setDraftEnd(e.target.value);
+                setDraftError(null);
+              }}
               className={INPUT_CLS}
             />
           </label>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="primary" size="xs" onClick={handleApplyCustom}>
+              Apply
+            </Button>
+            <Button type="button" variant="secondary" size="xs" onClick={handleCancelCustom}>
+              Cancel
+            </Button>
+          </div>
+          {draftError && (
+            <p className="text-[11px] text-[#E59898] w-full" role="alert">
+              {draftError}
+            </p>
+          )}
         </div>
       )}
 

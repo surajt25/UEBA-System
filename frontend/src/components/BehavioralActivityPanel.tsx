@@ -167,7 +167,7 @@ export function BehavioralActivityPanel({
   onSelectEntity,
   onSelectIp,
 }: BehavioralActivityPanelProps) {
-  const [timeRange, setTimeRange] = useState<TimeRangeState>(() => defaultTimeRange("24h"));
+  const [timeRange, setTimeRange] = useState<TimeRangeState>(() => defaultTimeRange("30d"));
   const [sources, setSources] = useState<string[]>([]);
   const [selectedSource, setSelectedSource] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<BehavioralActivityCategory | "">("");
@@ -428,6 +428,27 @@ export function BehavioralActivityPanel({
             setSelectedSource(src);
             setPage(1);
           }}
+          extraControls={
+            <select
+              aria-label="Filter by data quality"
+              value={qualityStatus}
+              onChange={(e) => {
+                setQualityStatus(e.target.value as BehavioralDataQualityStatus | "");
+                setPage(1);
+              }}
+              className={SELECT_CLS}
+            >
+              <option value="">All Quality Statuses</option>
+              {CANONICAL_QUALITY_STATUSES.map((status) => {
+                const pres = resolveQualityStatusPresentation(status);
+                return (
+                  <option key={status} value={status}>
+                    {pres.label}
+                  </option>
+                );
+              })}
+            </select>
+          }
           summaryText={
             resolvedRange.valid
               ? `Window: ${resolvedRange.label} • Matching findings: ${total.toLocaleString()}`
@@ -598,131 +619,6 @@ export function BehavioralActivityPanel({
         </div>
       </section>
 
-      {/* Visualizations: Activity Trend + Category & Severity Distributions */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <Card className="lg:col-span-6">
-          <CardHeader
-            title="Behavioral Activity Trend (UTC)"
-            subtitle={`Observation window volume • ${formatResolutionLabel(bucketMinutes)} buckets`}
-          />
-          <div className="p-4">
-            {chartData.length === 0 || chartData.every((d) => d.total === 0) ? (
-              <EmptyState
-                title="No activity trend in this period"
-                description="Behavioral findings matching your current filters will appear here."
-              />
-            ) : (
-              <div
-                className="h-48"
-                role="img"
-                aria-label={`Behavioral activity trend chart showing ${total.toLocaleString()} findings across ${chartData.length} UTC intervals`}
-              >
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={chartData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} vertical={false} />
-                    <XAxis
-                      dataKey="label"
-                      stroke={CHART_COLORS.axis}
-                      fontSize={10}
-                      minTickGap={18}
-                    />
-                    <YAxis stroke={CHART_COLORS.axis} fontSize={10} allowDecimals={false} />
-                    <Tooltip cursor={CHART_BAR_CURSOR} contentStyle={CHART_TOOLTIP_STYLE} />
-                    <Bar dataKey="critical" stackId="sev" fill={CHART_COLORS.critical} name="Critical" />
-                    <Bar dataKey="high" stackId="sev" fill="#DFAA7B" name="High" />
-                    <Bar dataKey="medium" stackId="sev" fill={CHART_COLORS.warning} name="Medium" />
-                    <Bar dataKey="low" stackId="sev" fill={CHART_COLORS.info} name="Low" />
-                    <Bar
-                      dataKey="informational"
-                      stackId="sev"
-                      fill={CHART_COLORS.muted}
-                      name="Info"
-                      radius={[2, 2, 0, 0]}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            )}
-          </div>
-        </Card>
-
-        <Card className="lg:col-span-3">
-          <CardHeader
-            title="Category Distribution"
-            subtitle="Click a category to filter"
-          />
-          <div className="p-4 space-y-2.5">
-            {CATEGORY_CARDS.map((card) => {
-              const count = byCategory?.[card.id]?.count ?? 0;
-              const pct = total > 0 ? Math.round((count / total) * 100) : 0;
-              const isSelected = selectedCategory === card.id;
-              return (
-                <button
-                  key={card.id}
-                  type="button"
-                  onClick={() => handleCategoryToggle(card.id)}
-                  aria-pressed={isSelected}
-                  className={`w-full text-left rounded p-1.5 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-[#5B9E9A] ${
-                    isSelected ? "bg-[#1A252C]" : "hover:bg-[#192029]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-[11px] mb-1">
-                    <span className="text-[#E2E8F0] truncate pr-2">{card.label}</span>
-                    <span className="font-mono text-[#929EAD] tabular-nums shrink-0">
-                      {count} ({pct}%)
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full rounded bg-[#0D1117] overflow-hidden">
-                    <div
-                      className={`h-full rounded ${isSelected ? "bg-[#5B9E9A]" : "bg-[#475569]"}`}
-                      style={{ width: `${total > 0 ? Math.max(count > 0 ? 4 : 0, pct) : 0}%` }}
-                    />
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </Card>
-
-        <Card className="lg:col-span-3">
-          <CardHeader
-            title="Severity Distribution"
-            subtitle="Click a severity to filter"
-          />
-          <div className="p-4 space-y-2.5">
-            {SEVERITY_ITEMS.map((sevItem) => {
-              const count = bySeverity?.[sevItem.id] ?? 0;
-              const pct = total > 0 ? Math.round((count / total) * 100) : 0;
-              const isSelected = severity === sevItem.id;
-              return (
-                <button
-                  key={sevItem.id}
-                  type="button"
-                  onClick={() => handleSeverityToggle(sevItem.id)}
-                  aria-pressed={isSelected}
-                  className={`w-full text-left rounded p-1.5 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-[#5B9E9A] ${
-                    isSelected ? "bg-[#1A252C]" : "hover:bg-[#192029]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-[11px] mb-1">
-                    <span className={`font-medium ${sevItem.textClass}`}>{sevItem.label}</span>
-                    <span className="font-mono text-[#929EAD] tabular-nums">
-                      {count} ({pct}%)
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full rounded bg-[#0D1117] overflow-hidden">
-                    <div
-                      className={`h-full rounded ${sevItem.barClass}`}
-                      style={{ width: `${total > 0 ? Math.max(count > 0 ? 4 : 0, pct) : 0}%` }}
-                    />
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </Card>
-      </div>
-
       {/* Filter & Search Controls */}
       <Card>
         <div className="p-3.5 flex flex-wrap items-center gap-2.5">
@@ -771,26 +667,6 @@ export function BehavioralActivityPanel({
             <option value="process">Process</option>
             <option value="file">File</option>
             <option value="application">Application</option>
-          </select>
-
-          <select
-            aria-label="Filter by data quality"
-            value={qualityStatus}
-            onChange={(e) => {
-              setQualityStatus(e.target.value as BehavioralDataQualityStatus | "");
-              setPage(1);
-            }}
-            className="px-3 py-2 text-sm bg-slate-900 border border-slate-700 rounded-lg text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          >
-            <option value="">All quality statuses</option>
-            {CANONICAL_QUALITY_STATUSES.map((status) => {
-              const pres = resolveQualityStatusPresentation(status);
-              return (
-                <option key={status} value={status}>
-                  {pres.label}
-                </option>
-              );
-            })}
           </select>
 
           {hasActiveFilters && (
@@ -922,6 +798,131 @@ export function BehavioralActivityPanel({
           onPageChange={setPage}
         />
       </Card>
+
+      {/* Visualizations: Activity Trend + Category & Severity Distributions */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <Card className="lg:col-span-6">
+          <CardHeader
+            title="Behavioral Activity Trend (UTC)"
+            subtitle={`Observation window volume • ${formatResolutionLabel(bucketMinutes)} buckets`}
+          />
+          <div className="p-4">
+            {chartData.length === 0 || chartData.every((d) => d.total === 0) ? (
+              <EmptyState
+                title="No activity trend in this period"
+                description="Behavioral findings matching your current filters will appear here."
+              />
+            ) : (
+              <div
+                className="h-48"
+                role="img"
+                aria-label={`Behavioral activity trend chart showing ${total.toLocaleString()} findings across ${chartData.length} UTC intervals`}
+              >
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={chartData}>
+                    <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} vertical={false} />
+                    <XAxis
+                      dataKey="label"
+                      stroke={CHART_COLORS.axis}
+                      fontSize={10}
+                      minTickGap={18}
+                    />
+                    <YAxis stroke={CHART_COLORS.axis} fontSize={10} allowDecimals={false} />
+                    <Tooltip cursor={CHART_BAR_CURSOR} contentStyle={CHART_TOOLTIP_STYLE} />
+                    <Bar dataKey="critical" stackId="sev" fill={CHART_COLORS.critical} name="Critical" />
+                    <Bar dataKey="high" stackId="sev" fill="#DFAA7B" name="High" />
+                    <Bar dataKey="medium" stackId="sev" fill={CHART_COLORS.warning} name="Medium" />
+                    <Bar dataKey="low" stackId="sev" fill={CHART_COLORS.info} name="Low" />
+                    <Bar
+                      dataKey="informational"
+                      stackId="sev"
+                      fill={CHART_COLORS.muted}
+                      name="Info"
+                      radius={[2, 2, 0, 0]}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </div>
+        </Card>
+
+        <Card className="lg:col-span-3">
+          <CardHeader
+            title="Category Distribution"
+            subtitle="Click a category to filter"
+          />
+          <div className="p-4 space-y-2.5">
+            {CATEGORY_CARDS.map((card) => {
+              const count = byCategory?.[card.id]?.count ?? 0;
+              const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+              const isSelected = selectedCategory === card.id;
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => handleCategoryToggle(card.id)}
+                  aria-pressed={isSelected}
+                  className={`w-full text-left rounded p-1.5 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-[#5B9E9A] ${
+                    isSelected ? "bg-[#1A252C]" : "hover:bg-[#192029]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <span className="text-[#E2E8F0] truncate pr-2">{card.label}</span>
+                    <span className="font-mono text-[#929EAD] tabular-nums shrink-0">
+                      {count} ({pct}%)
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded bg-[#0D1117] overflow-hidden">
+                    <div
+                      className={`h-full rounded ${isSelected ? "bg-[#5B9E9A]" : "bg-[#475569]"}`}
+                      style={{ width: `${total > 0 ? Math.max(count > 0 ? 4 : 0, pct) : 0}%` }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </Card>
+
+        <Card className="lg:col-span-3">
+          <CardHeader
+            title="Severity Distribution"
+            subtitle="Click a severity to filter"
+          />
+          <div className="p-4 space-y-2.5">
+            {SEVERITY_ITEMS.map((sevItem) => {
+              const count = bySeverity?.[sevItem.id] ?? 0;
+              const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+              const isSelected = severity === sevItem.id;
+              return (
+                <button
+                  key={sevItem.id}
+                  type="button"
+                  onClick={() => handleSeverityToggle(sevItem.id)}
+                  aria-pressed={isSelected}
+                  className={`w-full text-left rounded p-1.5 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-[#5B9E9A] ${
+                    isSelected ? "bg-[#1A252C]" : "hover:bg-[#192029]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <span className={`font-medium ${sevItem.textClass}`}>{sevItem.label}</span>
+                    <span className="font-mono text-[#929EAD] tabular-nums">
+                      {count} ({pct}%)
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded bg-[#0D1117] overflow-hidden">
+                    <div
+                      className={`h-full rounded ${sevItem.barClass}`}
+                      style={{ width: `${total > 0 ? Math.max(count > 0 ? 4 : 0, pct) : 0}%` }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </Card>
+      </div>
 
       {/* Activity Investigation Detail Drawer */}
       {selectedActivityId && (

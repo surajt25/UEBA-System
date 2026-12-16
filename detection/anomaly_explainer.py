@@ -60,6 +60,7 @@ class AnomalyFinding:
     feature_deviations: dict[str, dict[str, Any]] = field(default_factory=dict)
     baseline_comparison: dict[str, Any] = field(default_factory=dict)
     detected_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    first_detected_at: Optional[str] = None
     is_confirmed_malicious: bool = False  # Always False: signal requires analyst review.
 
     @classmethod
@@ -94,6 +95,8 @@ class AnomalyFinding:
         feature_deviations: Optional[dict[str, dict[str, Any]]] = None,
         baseline_comparison: Optional[dict[str, Any]] = None,
         severity: Optional[str] = None,
+        detected_at: Optional[str] = None,
+        first_detected_at: Optional[str] = None,
     ) -> "AnomalyFinding":
         bounded_score = max(0.0, min(1.0, float(score)))
         bounded_conf = max(0.0, min(1.0, float(confidence)))
@@ -102,6 +105,7 @@ class AnomalyFinding:
             entity_type, entity_key_hash, window_start, window_end,
         )
         deterministic_id = str(uuid.uuid5(uuid.NAMESPACE_URL, fkey))
+        now_iso = detected_at or datetime.now(timezone.utc).isoformat()
         return cls(
             anomaly_id=deterministic_id,
             detector_type=detector_type,
@@ -117,6 +121,8 @@ class AnomalyFinding:
             reason=reason,
             feature_deviations=feature_deviations or {},
             baseline_comparison=baseline_comparison or {},
+            detected_at=now_iso,
+            first_detected_at=first_detected_at,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -136,6 +142,7 @@ class AnomalyFinding:
             "feature_deviations": self.feature_deviations,
             "baseline_comparison": self.baseline_comparison,
             "detected_at": self.detected_at,
+            "first_detected_at": self.first_detected_at,
             "is_confirmed_malicious": self.is_confirmed_malicious,
         }
 
@@ -177,7 +184,8 @@ class AnomalyStore:
                     reason TEXT NOT NULL,
                     feature_deviations_json TEXT NOT NULL,
                     baseline_comparison_json TEXT NOT NULL,
-                    detected_at TEXT NOT NULL
+                    detected_at TEXT NOT NULL,
+                    first_detected_at TEXT
                 )
             """)
             conn.execute("""
@@ -194,6 +202,9 @@ class AnomalyStore:
             }
             if "finding_key" not in cols:
                 conn.execute("ALTER TABLE anomalies ADD COLUMN finding_key TEXT")
+            if "first_detected_at" not in cols:
+                # Leave historical rows NULL; original availability timestamps cannot be reliably reconstructed.
+                conn.execute("ALTER TABLE anomalies ADD COLUMN first_detected_at TEXT")
             conn.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_anomalies_finding_key
                 ON anomalies(finding_key)
@@ -205,6 +216,7 @@ class AnomalyStore:
             return 0
         with self._db_session() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            persisted_now_iso = datetime.now(timezone.utc).isoformat()
             for f in findings:
                 fkey = AnomalyFinding.compute_finding_key(
                     f.detector_type,
@@ -220,9 +232,10 @@ class AnomalyStore:
                         anomaly_id, finding_key, detector_type, anomaly_type, source_id,
                         entity_type, entity_key_hash, window_start, window_end,
                         severity, score, confidence, reason,
-                        feature_deviations_json, baseline_comparison_json, detected_at
+                        feature_deviations_json, baseline_comparison_json,
+                        detected_at, first_detected_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(finding_key) WHERE finding_key IS NOT NULL
                     DO UPDATE SET
                         severity = excluded.severity,
@@ -249,6 +262,7 @@ class AnomalyStore:
                     json.dumps(f.feature_deviations),
                     json.dumps(f.baseline_comparison),
                     f.detected_at,
+                    f.first_detected_at if f.first_detected_at is not None else persisted_now_iso,
                 ))
         return len(findings)
 

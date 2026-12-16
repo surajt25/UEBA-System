@@ -439,6 +439,7 @@ def build_v1_router(
             rescore_only=payload.rescore_only,
             query_strategy=payload.query_strategy,
             enforce_retention=payload.enforce_retention,
+            baseline_replay_mode=payload.baseline_replay_mode,
         )
         try:
             return analysis_runner.start_job(scope, background=True)

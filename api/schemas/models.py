@@ -43,6 +43,7 @@ class AnalysisRunRequest(BaseModel):
     rescore_only: bool = False
     query_strategy: Literal["auto", "aggregation_first", "events_pit"] = "auto"
     enforce_retention: bool = False
+    baseline_replay_mode: Literal["operational_rescore", "historical_backtest"] = "operational_rescore"
 
     @model_validator(mode="after")
     def validate_time_range(self) -> "AnalysisRunRequest":

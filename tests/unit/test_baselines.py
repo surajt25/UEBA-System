@@ -9,7 +9,12 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from baselines.adaptive_updater import BaselineExclusionPolicy, detect_concept_drift
+from baselines.adaptive_updater import (
+    BaselineExclusionPolicy,
+    detect_concept_drift,
+    filter_eligible_windows,
+    parse_utc_datetime,
+)
 from baselines.baseline_engine import BaselineEngine, BaselineLevel
 from baselines.confidence import evaluate_baseline_confidence
 from baselines.statistical_baseline import compute_feature_stats, compute_temporal_distribution
@@ -159,6 +164,101 @@ class TestBaselines(unittest.TestCase):
             )
             self.assertIsNotNone(resolved)
             self.assertEqual(resolved.baseline_level, BaselineLevel.ORGANIZATION)
+
+    def test_filter_eligible_windows_strict_utc_bounds_and_window_end_safeguards(self):
+        ref = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        valid_past = {
+            "window_start": "2026-12-01T11:30:00Z",
+            "window_end": "2026-12-01T11:45:00Z",
+            "counters": {"failed_logons": 1},
+        }
+        boundary_end = {
+            "window_start": "2026-12-01T11:45:00+00:00",
+            "window_end": "2026-12-01T12:00:00+00:00",
+            "counters": {"failed_logons": 2},
+        }
+        overlapping = {
+            "window_start": "2026-12-01T11:30:00+00:00",
+            "window_end": "2026-12-01T12:30:00+00:00",
+            "counters": {"failed_logons": 50},
+        }
+        future_win = {
+            "window_start": "2026-12-01T12:00:00Z",
+            "window_end": "2026-12-01T12:15:00Z",
+            "counters": {"failed_logons": 99},
+        }
+        eligible, excluded = filter_eligible_windows(
+            [valid_past, boundary_end, overlapping, future_win],
+            rolling_days=30,
+            reference_time=ref,
+        )
+        self.assertEqual(excluded, 0)
+        self.assertEqual(len(eligible), 2)
+        self.assertEqual(
+            {parse_utc_datetime(w["window_start"]) for w in eligible},
+            {
+                parse_utc_datetime("2026-12-01T11:30:00Z"),
+                parse_utc_datetime("2026-12-01T11:45:00+00:00"),
+            },
+        )
+
+        # Production default must reject missing or malformed window_end rather than falling back
+        missing_end = {"window_start": "2026-12-01T11:00:00Z", "counters": {"failed_logons": 1}}
+        with self.assertRaises(ValueError):
+            filter_eligible_windows([missing_end], rolling_days=30, reference_time=ref)
+
+        malformed_end = {
+            "window_start": "2026-12-01T11:00:00Z",
+            "window_end": "invalid-timestamp",
+            "counters": {"failed_logons": 1},
+        }
+        with self.assertRaises(ValueError):
+            filter_eligible_windows([malformed_end], rolling_days=30, reference_time=ref)
+
+        # Synthetic fixture compatibility opt-in falls back cleanly to window_start < ref
+        synth_elig, _ = filter_eligible_windows(
+            [missing_end, future_win],
+            rolling_days=30,
+            reference_time=ref,
+            allow_missing_window_end=True,
+        )
+        self.assertEqual(len(synth_elig), 1)
+        self.assertEqual(synth_elig[0]["window_start"], "2026-12-01T11:00:00Z")
+
+    def test_exclusion_policy_risk_threshold_and_false_positive_approval(self):
+        policy = BaselineExclusionPolicy()
+        medium_unalerted = {
+            "window_start": "2026-11-30T10:00:00Z",
+            "window_end": "2026-11-30T10:15:00Z",
+            "risk_score": 46.0,  # medium severity in [45, 70) but below threshold 50.0
+            "is_suspicious": False,
+        }
+        at_threshold = {
+            "window_start": "2026-11-30T10:15:00Z",
+            "window_end": "2026-11-30T10:30:00Z",
+            "risk_score": 50.0,
+        }
+        fp_approved = {
+            "window_start": "2026-11-30T10:30:00Z",
+            "window_end": "2026-11-30T10:45:00Z",
+            "risk_score": 82.0,
+            "alert_status": "false_positive",
+            "approved_for_baseline": True,
+        }
+        confirmed_malicious_flag = {
+            "window_start": "2026-11-30T10:45:00Z",
+            "window_end": "2026-11-30T11:00:00Z",
+            "approved_for_baseline": True,
+            "is_confirmed_malicious": True,
+        }
+        eligible, excluded = filter_eligible_windows(
+            [medium_unalerted, at_threshold, fp_approved, confirmed_malicious_flag],
+            policy=policy,
+            rolling_days=30,
+            reference_time=datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(len(eligible), 2)
+        self.assertEqual(excluded, 2)
 
 
 if __name__ == "__main__":

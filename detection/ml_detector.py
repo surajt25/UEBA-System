@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 import numpy as np
 
+from baselines.adaptive_updater import parse_utc_datetime
 from detection.anomaly_explainer import AnomalyFinding, extract_feature_vector
 
 
@@ -310,6 +311,17 @@ class MLAnomalyDetector:
         self.threshold: float = 0.65
         self.evaluation_report: Optional[ModelEvaluationReport] = None
 
+    def config_version_key(self) -> tuple[Any, ...]:
+        """Return deterministic ML configuration and hyperparameter version key."""
+        return (
+            self.model_version,
+            int(self.model.n_estimators),
+            int(self.model.max_samples),
+            int(self.model.random_state),
+            float(self.validation_fraction),
+            float(self.calibration_quantile),
+        )
+
     def train_and_validate(self, windows: list[dict[str, Any]]) -> ModelEvaluationReport:
         """
         Split windows chronologically (preventing data leakage), fit preprocessor
@@ -320,7 +332,10 @@ class MLAnomalyDetector:
         if len(windows) < 10:
             raise ValueError("At least 10 feature windows are required for train/validation split.")
 
-        ordered = sorted(windows, key=lambda w: str(w.get("window_start", "")))
+        ordered = sorted(
+            windows,
+            key=lambda w: parse_utc_datetime(w.get("window_start")) or datetime.min.replace(tzinfo=timezone.utc),
+        )
         val_count = max(2, int(len(ordered) * self.validation_fraction))
         train_windows = ordered[:-val_count]
         val_windows = ordered[-val_count:]

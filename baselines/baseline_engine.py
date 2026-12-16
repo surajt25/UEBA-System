@@ -20,6 +20,7 @@ from baselines.adaptive_updater import (
     DriftReport,
     detect_concept_drift,
     filter_eligible_windows,
+    parse_utc_datetime,
 )
 from baselines.confidence import BaselineConfidence, evaluate_baseline_confidence
 from baselines.statistical_baseline import (
@@ -104,6 +105,20 @@ class BaselineEngine:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize_db()
 
+    def config_version_key(
+        self,
+        exclusion_policy: Optional[BaselineExclusionPolicy] = None,
+    ) -> tuple[Any, ...]:
+        """Return deterministic baseline configuration key for cache invalidation."""
+        policy = exclusion_policy if exclusion_policy is not None else BaselineExclusionPolicy()
+        return (
+            int(self.rolling_days),
+            int(self.min_samples_required),
+            float(self.min_observation_days),
+            float(self.ema_alpha),
+            policy.config_key(),
+        )
+
     @contextmanager
     def _db_session(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=30)
@@ -172,7 +187,10 @@ class BaselineEngine:
     def _extract_numeric_vectors(windows: Iterable[dict[str, Any]]) -> dict[str, list[float]]:
         """Extract aligned numeric series across all observed feature names."""
 
-        ordered = sorted(windows, key=lambda w: str(w.get("window_start", "")))
+        ordered = sorted(
+            windows,
+            key=lambda w: parse_utc_datetime(w.get("window_start")) or datetime.min.replace(tzinfo=timezone.utc),
+        )
         feature_names: set[str] = set()
         extracted_maps: list[dict[str, float]] = []
 
@@ -218,7 +236,10 @@ class BaselineEngine:
         if not eligible:
             return None
 
-        ordered = sorted(eligible, key=lambda w: str(w.get("window_start", "")))
+        ordered = sorted(
+            eligible,
+            key=lambda w: parse_utc_datetime(w.get("window_start")) or datetime.min.replace(tzinfo=timezone.utc),
+        )
         obs_start_str = str(ordered[0]["window_start"])
         obs_end_str = str(ordered[-1].get("window_end") or ordered[-1]["window_start"])
         obs_start = datetime.fromisoformat(obs_start_str.replace("Z", "+00:00"))
@@ -309,7 +330,10 @@ class BaselineEngine:
         if not eligible:
             return (None, [])
 
-        ordered = sorted(eligible, key=lambda w: str(w.get("window_start", "")))
+        ordered = sorted(
+            eligible,
+            key=lambda w: parse_utc_datetime(w.get("window_start")) or datetime.min.replace(tzinfo=timezone.utc),
+        )
         obs_start_str = str(ordered[0]["window_start"])
         obs_end_str = str(ordered[-1].get("window_end") or ordered[-1]["window_start"])
 

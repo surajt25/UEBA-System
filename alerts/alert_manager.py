@@ -108,6 +108,10 @@ class AlertManager:
                     FOREIGN KEY (alert_id) REFERENCES alerts(alert_id)
                 )
             """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_alert_audit_alert_created
+                ON alert_audit_log(alert_id, created_at)
+            """)
 
     @staticmethod
     def _validate_severity(severity: str) -> str:

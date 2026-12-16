@@ -181,7 +181,7 @@ class FeatureAggregator:
         vault_items: list[tuple[str, str, str, dict]] = []
         events_without_primary_payload: dict[str, list[tuple[str, object]]] = {}
         resolved_by_doc: list[tuple[str, list, str, object]] = []
-        rels_by_doc: list[tuple[str, list]] = []
+        rels_by_doc: list[tuple[str, str, object, list]] = []
 
         for event in events:
             merged_by_entity: dict[tuple[str, str], dict] = {}
@@ -267,7 +267,7 @@ class FeatureAggregator:
             if self.relationship_engine is not None:
                 rels = self.relationship_engine.extract_relationships(event)
                 if rels:
-                    rels_by_doc.append((event.document_id, rels))
+                    rels_by_doc.append((event.source_id, event.document_id, event.timestamp, rels))
 
         # 1. IdentityVault label upsert is strictly idempotent (never increments counters).
         if vault_items and self.identity_vault is not None:
@@ -322,14 +322,17 @@ class FeatureAggregator:
                 self.entity_registry.record_entities_batch(filtered_entity_items)
 
         if rels_by_doc and self.relationship_engine is not None:
-            filtered_rels = [
-                rel
-                for doc_id, rels in rels_by_doc
-                if doc_id in new_primary_doc_ids
-                for rel in rels
-            ]
-            if filtered_rels:
-                self.relationship_engine.record_relationships(filtered_rels)
+            if hasattr(self.relationship_engine, "record_event_relationships"):
+                self.relationship_engine.record_event_relationships(rels_by_doc)
+            else:
+                filtered_rels = [
+                    rel
+                    for _sid, doc_id, _ts, rels in rels_by_doc
+                    if doc_id in new_primary_doc_ids
+                    for rel in rels
+                ]
+                if filtered_rels:
+                    self.relationship_engine.record_relationships(filtered_rels)
 
         if not batch_payloads and not ip_payloads_by_source:
             return AggregatedFeatureResult(

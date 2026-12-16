@@ -685,6 +685,131 @@ class CheckpointManager:
             )
             return int(cur.rowcount)
 
+    def verify_horizon_coverage(
+        self,
+        source_id: str,
+        range_start: datetime | str,
+        range_end: datetime | str,
+        expected_pipeline: Optional[tuple[str, str]] = None,
+    ) -> dict[str, Any]:
+        """
+        Verify whether a single coherent `(feature_version, detector_id)` pipeline covers
+        the entire half-open UTC interval `[range_start, range_end)` contiguously without gaps,
+        and without any overlapping unresolved (`partial`/`incomplete`/`cancelled`) records
+        across any pipeline for `source_id`.
+        """
+        req_start = self._ensure_utc(range_start, "range_start")
+        req_end = self._ensure_utc(range_end, "range_end")
+        if req_start >= req_end:
+            raise ValueError("range_start must be earlier than range_end.")
+
+        exp_pipe = (
+            (str(expected_pipeline[0]), str(expected_pipeline[1]))
+            if expected_pipeline is not None
+            else None
+        )
+
+        with self._connect() as connection:
+            rows = connection.execute("""
+                SELECT feature_version, detector_id, slice_start, slice_end, status
+                FROM analysis_coverage
+                WHERE source_id = ?
+                  AND slice_end > ?
+                  AND slice_start < ?
+                ORDER BY feature_version ASC, detector_id ASC, slice_start ASC
+            """, (source_id, req_start.isoformat(), req_end.isoformat())).fetchall()
+
+        pipelines_seen: set[tuple[str, str]] = set()
+        covered_by_pipeline: dict[tuple[str, str], list[tuple[datetime, datetime]]] = {}
+        unresolved_records: list[dict[str, Any]] = []
+
+        for r in rows:
+            pipe_key = (str(r["feature_version"]), str(r["detector_id"]))
+            pipelines_seen.add(pipe_key)
+            status = str(r["status"]).strip().lower()
+            try:
+                raw_s = self._ensure_utc(r["slice_start"], "slice_start")
+                raw_e = self._ensure_utc(r["slice_end"], "slice_end")
+            except ValueError:
+                unresolved_records.append({
+                    "pipeline": f"{pipe_key[0]}:{pipe_key[1]}",
+                    "status": "malformed_timestamps",
+                })
+                continue
+
+            clamped_s = max(req_start, raw_s)
+            clamped_e = min(req_end, raw_e)
+            if clamped_s >= clamped_e:
+                continue
+
+            if status in self.COVERED_SLICE_STATUSES:
+                covered_by_pipeline.setdefault(pipe_key, []).append((clamped_s, clamped_e))
+            else:
+                unresolved_records.append({
+                    "pipeline": f"{pipe_key[0]}:{pipe_key[1]}",
+                    "status": status,
+                    "slice_start": clamped_s.isoformat(),
+                    "slice_end": clamped_e.isoformat(),
+                })
+
+        base_result = {
+            "source_id": source_id,
+            "range_start": req_start.isoformat(),
+            "range_end": req_end.isoformat(),
+            "expected_pipeline": list(exp_pipe) if exp_pipe is not None else None,
+            "verified_pipeline": None,
+            "complete": False,
+            "unresolved_count": len(unresolved_records),
+            "pipelines_seen": sorted(f"{fv}:{det}" for fv, det in pipelines_seen),
+        }
+
+        if unresolved_records:
+            return {
+                **base_result,
+                "reason": "unresolved_overlapping_coverage",
+            }
+
+        if not covered_by_pipeline:
+            return {
+                **base_result,
+                "reason": "missing_coverage",
+            }
+
+        if exp_pipe is not None:
+            intervals = covered_by_pipeline.get(exp_pipe)
+            if not intervals:
+                return {
+                    **base_result,
+                    "reason": "pipeline_mismatch",
+                }
+            merged = self._merge_intervals(intervals)
+            if len(merged) == 1 and merged[0][0] <= req_start and merged[0][1] >= req_end:
+                return {
+                    **base_result,
+                    "complete": True,
+                    "verified_pipeline": list(exp_pipe),
+                    "reason": "ok",
+                }
+            return {
+                **base_result,
+                "reason": "coverage_gaps",
+            }
+
+        for pipe_key in sorted(covered_by_pipeline.keys()):
+            merged = self._merge_intervals(covered_by_pipeline[pipe_key])
+            if len(merged) == 1 and merged[0][0] <= req_start and merged[0][1] >= req_end:
+                return {
+                    **base_result,
+                    "complete": True,
+                    "verified_pipeline": list(pipe_key),
+                    "reason": "ok",
+                }
+
+        return {
+            **base_result,
+            "reason": "coverage_gaps_or_split_pipelines",
+        }
+
 
 # 5. LAZY DEFAULT CHECKPOINT MANAGER
 

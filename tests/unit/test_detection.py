@@ -4,6 +4,7 @@ detection.ml_detector, and detection.anomaly_explainer.
 Runs strictly offline with temporary SQLite/JSON files.
 """
 
+import time
 from contextlib import closing
 import sqlite3
 import tempfile
@@ -228,14 +229,15 @@ class TestAnomalyDetection(unittest.TestCase):
 
             store = AnomalyStore(db_path)
 
-            # 1) Migrated historical row must remain NULL (NEVER backfilled from detected_at)
+            # 1) Migrated historical row must remain NULL for both first_detected_at and score_updated_at
             legacy_loaded = store.get_anomaly("legacy-id-1")
             self.assertIsNotNone(legacy_loaded)
             self.assertEqual(legacy_loaded["detected_at"], "2026-11-05T09:20:00+00:00")
             self.assertIsNone(legacy_loaded["first_detected_at"])
+            self.assertIsNone(legacy_loaded["score_updated_at"])
 
-            # 2) Upserting legacy finding updates detected_at but keeps first_detected_at NULL
-            legacy_reupserted = AnomalyFinding.create(
+            # 2) Identical score/confidence/severity resave preserves legacy NULL score_updated_at and first_detected_at
+            legacy_identical = AnomalyFinding.create(
                 detector_type="rule",
                 anomaly_type="repeated_failed_authentication",
                 source_id="authentication",
@@ -243,15 +245,38 @@ class TestAnomalyDetection(unittest.TestCase):
                 entity_key_hash="hash-legacy-u1",
                 window_start="2026-11-05T09:00:00+00:00",
                 window_end="2026-11-05T09:15:00+00:00",
+                severity="high",
+                score=0.8,
+                confidence=0.9,
+                reason="Re-saved identical score",
+                detected_at="2026-11-19T00:00:00+00:00",
+            )
+            store.save_findings([legacy_identical])
+            legacy_mid = store.get_anomaly("legacy-id-1")
+            self.assertEqual(legacy_mid["detected_at"], "2026-11-19T00:00:00+00:00")
+            self.assertIsNone(legacy_mid["first_detected_at"])
+            self.assertIsNone(legacy_mid["score_updated_at"])
+
+            # 2b) Upsert changing score advances score_updated_at while keeping legacy first_detected_at NULL
+            legacy_changed = AnomalyFinding.create(
+                detector_type="rule",
+                anomaly_type="repeated_failed_authentication",
+                source_id="authentication",
+                entity_type="user",
+                entity_key_hash="hash-legacy-u1",
+                window_start="2026-11-05T09:00:00+00:00",
+                window_end="2026-11-05T09:15:00+00:00",
+                severity="high",
                 score=0.85,
                 confidence=0.92,
                 reason="Re-scored operationally",
                 detected_at="2026-11-20T00:00:00+00:00",
             )
-            store.save_findings([legacy_reupserted])
+            store.save_findings([legacy_changed])
             legacy_after = store.get_anomaly("legacy-id-1")
             self.assertEqual(legacy_after["detected_at"], "2026-11-20T00:00:00+00:00")
             self.assertIsNone(legacy_after["first_detected_at"])
+            self.assertIsNotNone(legacy_after["score_updated_at"])
 
             # 3) Finding construction without persistence leaves first_detected_at as None
             fresh_first = AnomalyFinding.create(
@@ -289,16 +314,17 @@ class TestAnomalyDetection(unittest.TestCase):
             self.assertIsNone(fresh_first.first_detected_at)
             self.assertIsNone(store.get_anomaly(fresh_first.anomaly_id))
 
-            # 5) Successful initial insert assigns persistence timestamp inside transaction
+            # 5) Successful initial insert assigns DB persistence timestamps inside transaction
             store.save_findings([fresh_first])
             inserted = store.get_anomaly(fresh_first.anomaly_id)
             self.assertEqual(inserted["detected_at"], "2026-11-10T01:16:00+00:00")
             self.assertIsNotNone(inserted["first_detected_at"])
-            self.assertNotEqual(inserted["first_detected_at"], "2026-11-10T01:16:00+00:00")
+            self.assertEqual(inserted["first_detected_at"], inserted["score_updated_at"])
             initial_avail = inserted["first_detected_at"]
 
-            # 6) Subsequent upsert updates detected_at but preserves immutable first_detected_at
-            fresh_rescore = AnomalyFinding.create(
+            # 5b) Re-saving identical score/confidence/severity does NOT advance score_updated_at
+            time.sleep(0.01)
+            identical_resave = AnomalyFinding.create(
                 detector_type="statistical",
                 anomaly_type="statistical_behavioral_deviation",
                 source_id="authentication",
@@ -306,19 +332,46 @@ class TestAnomalyDetection(unittest.TestCase):
                 entity_key_hash="hash-new-u2",
                 window_start="2026-11-10T01:00:00+00:00",
                 window_end="2026-11-10T01:15:00+00:00",
-                score=0.91,
-                confidence=0.95,
-                reason="Later rescore",
-                detected_at="2026-11-18T12:00:00+00:00",
-                first_detected_at="2026-11-18T12:00:00+00:00",
+                score=0.72,
+                confidence=0.85,
+                reason="Same score version",
+                detected_at="2026-11-11T00:00:00+00:00",
             )
-            store.save_findings([fresh_rescore])
-            after_rescore = store.get_anomaly(fresh_first.anomaly_id)
-            self.assertEqual(after_rescore["detected_at"], "2026-11-18T12:00:00+00:00")
-            self.assertEqual(after_rescore["score"], 0.91)
-            self.assertEqual(after_rescore["first_detected_at"], initial_avail)
+            store.save_findings([identical_resave])
+            after_identical = store.get_anomaly(fresh_first.anomaly_id)
+            self.assertEqual(after_identical["detected_at"], "2026-11-11T00:00:00+00:00")
+            self.assertEqual(after_identical["score_updated_at"], initial_avail)
 
-            # 7) Explicit first_detected_at override preserved on brand-new insert (e.g. backfill/test)
+            # 6) Changing score, confidence, or severity independently advances score_updated_at while preserving immutable first_detected_at
+            time.sleep(0.01)
+            for next_score, next_conf, next_sev in (
+                (0.79, 0.85, "high"),
+                (0.79, 0.91, "high"),
+                (0.79, 0.91, "critical"),
+            ):
+                prev_su = store.get_anomaly(fresh_first.anomaly_id)["score_updated_at"]
+                time.sleep(0.01)
+                upd = AnomalyFinding.create(
+                    detector_type="statistical",
+                    anomaly_type="statistical_behavioral_deviation",
+                    source_id="authentication",
+                    entity_type="user",
+                    entity_key_hash="hash-new-u2",
+                    window_start="2026-11-10T01:00:00+00:00",
+                    window_end="2026-11-10T01:15:00+00:00",
+                    score=next_score,
+                    confidence=next_conf,
+                    severity=next_sev,
+                    reason="Score version bump",
+                    detected_at="2026-11-18T12:00:00+00:00",
+                    first_detected_at="2026-11-18T12:00:00+00:00",
+                )
+                store.save_findings([upd])
+                after_upd = store.get_anomaly(fresh_first.anomaly_id)
+                self.assertEqual(after_upd["first_detected_at"], initial_avail)
+                self.assertGreater(after_upd["score_updated_at"], prev_su)
+
+            # 7) Explicit first_detected_at override preserved on brand-new insert, while score_updated_at remains DB-controlled
             explicit_finding = AnomalyFinding.create(
                 detector_type="rule",
                 anomaly_type="explicit_override",
@@ -336,6 +389,15 @@ class TestAnomalyDetection(unittest.TestCase):
             store.save_findings([explicit_finding])
             loaded_explicit = store.get_anomaly(explicit_finding.anomaly_id)
             self.assertEqual(loaded_explicit["first_detected_at"], "2026-11-12T00:18:00+00:00")
+            self.assertNotEqual(loaded_explicit["score_updated_at"], "2026-11-12T00:18:00+00:00")
+
+            # 8) Fresh DB initialization includes score_updated_at cleanly
+            fresh_db = Path(tmpdir) / "fresh_anomalies.db"
+            AnomalyStore(fresh_db)
+            with closing(sqlite3.connect(str(fresh_db))) as fconn:
+                fcols = {r[1] for r in fconn.execute("PRAGMA table_info(anomalies)").fetchall()}
+            self.assertIn("score_updated_at", fcols)
+            self.assertIn("first_detected_at", fcols)
 
 
 if __name__ == "__main__":

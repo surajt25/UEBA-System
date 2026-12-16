@@ -142,6 +142,7 @@ export interface IpAnalyticsRow {
 export interface IpAnalyticsDetail extends EntityDetail {
   features: FeatureWindow[];
   baselines: BaselineRecord[];
+  peer_baselines?: BaselineRecord[];
   anomalies: AnomalyRecord[];
 }
 
@@ -229,6 +230,15 @@ export interface AlertRecord {
     note: string | null;
     created_at: string;
   }>;
+}
+
+export interface AlertRelatedEventsResponse {
+  alert_id: string;
+  entity_key_hash: string;
+  display_label?: string;
+  related_anomalies: AnomalyRecord[];
+  related_event_refs: Array<Record<string, unknown>>;
+  entity_timeline: Array<Record<string, unknown>>;
 }
 
 export interface IncidentRecord {
@@ -395,4 +405,197 @@ export interface AnomalyEvidenceResponse {
   total_hits: number;
   next_search_after: string | null;
   events: AnomalyEvidenceEvent[];
+}
+
+export type BehavioralActivityCategory =
+  | "new_process_execution"
+  | "new_host_access"
+  | "off_shift_activity"
+  | "failed_authentication"
+  | "reconnaissance_discovery";
+
+export interface MitreAttackInfo {
+  tactic?: string;
+  technique_id?: string;
+  technique_name?: string;
+  [key: string]: unknown;
+}
+
+export type BehavioralDataQualityStatus =
+  | "verified_complete"
+  | "complete_by_origin"
+  | "partial"
+  | "legacy_unverified"
+  | "missing_window"
+  | "invalid_provenance"
+  | "unknown"
+  | "unavailable"
+  | (string & {});
+
+export type BehavioralRemediationStatus =
+  | "eligible_retry"
+  | "requires_full_reaggregation"
+  | "not_needed"
+  | "not_applicable"
+  | "unknown"
+  | (string & {});
+
+export interface BehavioralCoverageDiagnostics {
+  coverage_status?: string | null;
+  reason_codes?: string[] | null;
+  events_matched?: number | null;
+  buckets_written?: number | null;
+  missing_dimensions?: string[] | null;
+}
+
+export interface BehavioralRemediationEligibility {
+  status: BehavioralRemediationStatus;
+  reason_code?: string | null;
+  automated_action_available?: boolean | null;
+}
+
+export interface BehavioralActivityDataQuality {
+  status: BehavioralDataQualityStatus;
+  origin?: string | null;
+  verified?: boolean | null;
+  legacy_unverified?: boolean | null;
+  issues?: string[] | null;
+  coverage_status?: string | null;
+  metadata_valid?: boolean | null;
+  window_valid?: boolean | null;
+  coverage_diagnostics?: BehavioralCoverageDiagnostics | null;
+  remediation_eligibility?: BehavioralRemediationEligibility | null;
+}
+
+export interface BehavioralActivityItem {
+  anomaly_id: string;
+  detector_type: string;
+  anomaly_type: string;
+  category: BehavioralActivityCategory;
+  category_label: string;
+  source_id: string;
+  entity_type: string;
+  entity_key_hash: string;
+  display_label?: string;
+  window_start: string;
+  window_end: string;
+  severity: Severity;
+  score: number;
+  confidence: number;
+  reason: string;
+  feature_deviations: Record<string, Record<string, unknown>>;
+  baseline_comparison: Record<string, unknown>;
+  mitre_attack?: MitreAttackInfo | null;
+  aggregation_completeness?: Record<string, unknown>;
+  data_quality?: BehavioralActivityDataQuality | null;
+  detected_at: string;
+}
+
+export type BehavioralQualitySummary = Partial<
+  Record<
+    | "verified_complete"
+    | "complete_by_origin"
+    | "partial"
+    | "legacy_unverified"
+    | "missing_window"
+    | "invalid_provenance"
+    | "unknown"
+    | "unavailable",
+    number
+  >
+> &
+  Record<string, number>;
+
+export interface BehavioralActivitySummary {
+  total_matching: number;
+  by_category: Record<
+    BehavioralActivityCategory,
+    {
+      label: string;
+      count: number;
+    }
+  >;
+  by_severity: Record<Severity, number>;
+  by_quality?: BehavioralQualitySummary | null;
+}
+
+export interface BehavioralActivityTimelinePoint {
+  bucket_start: string;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  informational: number;
+  total: number;
+}
+
+export interface BehavioralActivityListResponse {
+  activities: BehavioralActivityItem[];
+  count: number;
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  pagination: {
+    limit: number;
+    offset: number;
+    total: number;
+    returned: number;
+    has_more: boolean;
+  };
+  summaries: BehavioralActivitySummary;
+  timeline?: BehavioralActivityTimelinePoint[];
+  timeline_bucket_minutes?: number;
+}
+
+export interface BehavioralActivityWindowSummary {
+  window_minutes: number;
+  event_count: number;
+  counters: Record<string, number>;
+  distinct_counts: Record<string, number>;
+  aggregation_origin: string;
+}
+
+export interface BehavioralActivityEntityContext {
+  entity_key_hash: string;
+  entity_type: string;
+  classifications: string[];
+  risk_score: number | null;
+  risk_level: string | null;
+}
+
+export interface BehavioralActivityRelatedAlert {
+  alert_id: string;
+  title: string;
+  severity: Severity;
+  status: AlertStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BehavioralActivityDetail extends BehavioralActivityItem {
+  finding_key?: string | null;
+  first_detected_at?: string | null;
+  score_updated_at?: string | null;
+  window_summary: BehavioralActivityWindowSummary | null;
+  entity_context: BehavioralActivityEntityContext;
+  related_alerts: BehavioralActivityRelatedAlert[];
+}
+
+export interface BehavioralActivityQueryParams {
+  category?: BehavioralActivityCategory;
+  anomaly_type?: string;
+  severity?: Severity;
+  source_id?: string;
+  entity_type?: string;
+  user?: string;
+  ip?: string;
+  host?: string;
+  search?: string;
+  start_time?: string;
+  end_time?: string;
+  bucket_minutes?: number;
+  quality_status?: BehavioralDataQualityStatus;
+  limit?: number;
+  offset?: number;
 }

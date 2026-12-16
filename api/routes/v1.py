@@ -2,7 +2,7 @@
 UEBA-VELOX: Versioned FastAPI v1 Routes.
 """
 
-from typing import Optional
+from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Path as ApiPath, Query, status
 
 from alerts.alert_manager import AlertManager
@@ -25,6 +25,18 @@ from extraction.source_registry import get_all_sources
 
 ENTITY_HASH_REGEX = r"^[a-f0-9]{64}$"
 ID_REGEX = r"^[A-Za-z0-9_-]{1,64}$"
+
+
+QualityStatusLiteral = Literal[
+    "verified_complete",
+    "complete_by_origin",
+    "partial",
+    "legacy_unverified",
+    "missing_window",
+    "invalid_provenance",
+    "unknown",
+    "unavailable",
+]
 
 
 def build_v1_router(
@@ -248,6 +260,63 @@ def build_v1_router(
         query_service._attach_labels_to_items([item], include_labels=True)
         return item
 
+    @router.get("/behavioral-activity")
+    def list_behavioral_activity(
+        category: Optional[str] = Query(default=None, max_length=64),
+        anomaly_type: Optional[str] = Query(default=None, max_length=64),
+        severity: Optional[SeverityLiteral] = Query(default=None),
+        source_id: Optional[str] = Query(default=None, max_length=64),
+        entity_type: Optional[str] = Query(default=None, max_length=32),
+        user: Optional[str] = Query(default=None, max_length=128),
+        ip: Optional[str] = Query(default=None, max_length=128),
+        host: Optional[str] = Query(default=None, max_length=128),
+        search: Optional[str] = Query(default=None, max_length=128),
+        start_time: Optional[str] = Query(default=None, max_length=64),
+        end_time: Optional[str] = Query(default=None, max_length=64),
+        bucket_minutes: Optional[int] = Query(default=None, ge=15, le=1440),
+        quality_status: Optional[QualityStatusLiteral] = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=10000),
+        _: AuthenticatedPrincipal = Depends(require_analyst),
+    ) -> dict:
+        try:
+            return query_service.list_behavioral_activity(
+                category=category,
+                anomaly_type=anomaly_type,
+                severity=severity,
+                source_id=source_id,
+                entity_type=entity_type,
+                user=user,
+                ip=ip,
+                host=host,
+                search=search,
+                start_time=start_time,
+                end_time=end_time,
+                bucket_minutes=bucket_minutes,
+                quality_status=quality_status,
+                limit=limit,
+                offset=offset,
+                include_labels=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    @router.get("/behavioral-activity/{activity_id}")
+    def get_behavioral_activity_detail(
+        activity_id: str = ApiPath(..., pattern=ID_REGEX),
+        _: AuthenticatedPrincipal = Depends(require_analyst),
+    ) -> dict:
+        detail = query_service.get_behavioral_activity_detail(
+            activity_id,
+            include_labels=True,
+        )
+        if detail is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Behavioral activity not found.",
+            )
+        return detail
+
     @router.get("/anomalies/{anomaly_id}/evidence")
     def get_anomaly_evidence(
         anomaly_id: str = ApiPath(..., pattern=ID_REGEX),
@@ -315,6 +384,7 @@ def build_v1_router(
         item = alert_manager.get_alert(alert_id)
         if item is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found.")
+        query_service._attach_labels_to_items([item], include_labels=True)
         return item
 
     @router.get("/alerts/{alert_id}/related-events")
@@ -330,14 +400,20 @@ def build_v1_router(
             anom = anomaly_store.get_anomaly(anom_id)
             if anom is not None:
                 related_anomalies.append(anom)
+        query_service._attach_labels_to_items(related_anomalies, include_labels=True)
         timeline = query_service.get_entity_timeline(alert["entity_key_hash"], limit=50)
-        return {
+        resolved = query_service.resolve_labels([alert["entity_key_hash"]], include_labels=True)
+        label_info = resolved.get(alert["entity_key_hash"]) or {}
+        payload = {
             "alert_id": alert_id,
             "entity_key_hash": alert["entity_key_hash"],
             "related_anomalies": related_anomalies,
             "related_event_refs": alert.get("related_event_refs", []),
             "entity_timeline": timeline,
         }
+        if label_info.get("label"):
+            payload["display_label"] = label_info["label"]
+        return payload
 
     @router.post("/alerts/{alert_id}/status")
     def update_alert_status(
@@ -346,12 +422,14 @@ def build_v1_router(
         principal: AuthenticatedPrincipal = Depends(require_analyst),
     ) -> dict:
         try:
-            return alert_manager.update_status(
+            updated = alert_manager.update_status(
                 alert_id=alert_id,
                 new_status=payload.status,
                 actor=principal.actor,
                 comment=payload.comment,
             )
+            query_service._attach_labels_to_items([updated], include_labels=True)
+            return updated
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
@@ -388,6 +466,7 @@ def build_v1_router(
         item = incident_manager.get_incident(incident_id)
         if item is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+        query_service._attach_labels_to_items([item], include_labels=True)
         return item
 
     @router.post("/incidents/{incident_id}/status")
@@ -397,12 +476,14 @@ def build_v1_router(
         principal: AuthenticatedPrincipal = Depends(require_analyst),
     ) -> dict:
         try:
-            return incident_manager.update_incident_status(
+            updated = incident_manager.update_incident_status(
                 incident_id=incident_id,
                 new_status=payload.status,
                 actor=principal.actor,
                 note=payload.note,
             )
+            query_service._attach_labels_to_items([updated], include_labels=True)
+            return updated
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 

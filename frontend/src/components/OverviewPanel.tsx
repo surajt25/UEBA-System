@@ -266,8 +266,15 @@ export function OverviewPanel({
                   overview.high_risk_users.map((u) => (
                     <tr
                       key={u.entity_key_hash}
+                      tabIndex={0}
                       onClick={() => onSelectEntity(u.entity_key_hash)}
-                      className="hover:bg-[#1A222C] cursor-pointer transition-colors"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onSelectEntity(u.entity_key_hash);
+                        }
+                      }}
+                      className="hover:bg-[#1A222C] cursor-pointer transition-colors focus:outline-none focus:bg-[#1A222C]"
                     >
                       <td
                         className="px-2.5 py-2 font-mono text-[#5B9E9A] max-w-[115px] truncate"
@@ -312,13 +319,21 @@ export function OverviewPanel({
                     </td>
                   </tr>
                 ) : (
-                  overview.high_risk_ips.map((ip) => (
+                  overview.high_risk_ips.map((ip) => {
+                    const selectIpRow = () =>
+                      onSelectIp ? onSelectIp(ip.entity_key_hash) : onSelectEntity(ip.entity_key_hash);
+                    return (
                     <tr
                       key={ip.entity_key_hash}
-                      onClick={() =>
-                        onSelectIp ? onSelectIp(ip.entity_key_hash) : onSelectEntity(ip.entity_key_hash)
-                      }
-                      className="hover:bg-[#1A222C] cursor-pointer transition-colors"
+                      tabIndex={0}
+                      onClick={selectIpRow}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          selectIpRow();
+                        }
+                      }}
+                      className="hover:bg-[#1A222C] cursor-pointer transition-colors focus:outline-none focus:bg-[#1A222C]"
                     >
                       <td
                         className="px-2.5 py-2 font-mono text-[#5B9E9A] max-w-[115px] truncate"
@@ -336,7 +351,8 @@ export function OverviewPanel({
                         {ip.deduplicated_signal_count}
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -366,8 +382,15 @@ export function OverviewPanel({
                   overview.high_risk_hosts.map((h) => (
                     <tr
                       key={h.entity_key_hash}
+                      tabIndex={0}
                       onClick={() => onSelectEntity(h.entity_key_hash)}
-                      className="hover:bg-[#1A222C] cursor-pointer transition-colors"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onSelectEntity(h.entity_key_hash);
+                        }
+                      }}
+                      className="hover:bg-[#1A222C] cursor-pointer transition-colors focus:outline-none focus:bg-[#1A222C]"
                     >
                       <td
                         className="px-2.5 py-2 font-mono text-[#5B9E9A] max-w-[115px] truncate"
@@ -447,8 +470,15 @@ export function OverviewPanel({
                 overview.recent_anomalies.map((a) => (
                   <tr
                     key={a.anomaly_id}
+                    tabIndex={0}
                     onClick={() => onSelectEntity(a.entity_key_hash)}
-                    className="hover:bg-[#1A222C] cursor-pointer transition-colors"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectEntity(a.entity_key_hash);
+                      }
+                    }}
+                    className="hover:bg-[#1A222C] cursor-pointer transition-colors focus:outline-none focus:bg-[#1A222C]"
                   >
                     <td className="px-4 py-2 font-mono text-[#929EAD] whitespace-nowrap">
                       {formatUtcTimestamp(a.window_start)}

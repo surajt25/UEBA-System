@@ -6,7 +6,7 @@ required telemetry dimensions, and underlying rule/statistical/ML checks.
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 
 @dataclass(frozen=True)
@@ -34,8 +34,8 @@ DETECTION_CHECKS: dict[str, DetectionCheckSpec] = {
         check_id="auth_failures",
         name="Authentication Failures & Brute Force",
         description=(
-            "Detects repeated logon failures, high failed-auth ratios, "
-            "Kerberos pre-auth failures, and brute-force source IPs."
+            "Detects repeated logon failures, high failed-auth ratios, Kerberos "
+            "pre-auth failures, failure-to-success sequences, and brute-force source IPs."
         ),
         compatible_sources=("authentication",),
         detector_kinds=("rule",),
@@ -63,7 +63,8 @@ DETECTION_CHECKS: dict[str, DetectionCheckSpec] = {
         name="Statistical & ML Behavioral Baselines",
         description=(
             "Compares each window against strictly prior individual, peer-group, "
-            "and organization baselines using Robust Z-score, IQR, and Isolation Forest."
+            "and organization baselines (Robust Z-score, IQR, Isolation Forest) "
+            "plus configured working schedules and learned off-shift activity."
         ),
         compatible_sources=(
             "authentication",
@@ -104,8 +105,10 @@ DETECTION_CHECKS: dict[str, DetectionCheckSpec] = {
         check_id="lateral_and_endpoint",
         name="Lateral Movement, Process, DNS & File Rules",
         description=(
-            "Detects unusual RDP logons, host/destination fan-out, suspicious process "
-            "chains, DNS NXDOMAIN bursts, bulk file writes, and sensitive path access."
+            "Detects unusual RDP logons, first-time host access, newly discovered "
+            "hosts, host/destination fan-out, first-seen processes, endpoint discovery "
+            "commands, suspicious process chains, DNS NXDOMAIN bursts, bulk file writes, "
+            "and sensitive path access."
         ),
         compatible_sources=(
             "authentication",
@@ -128,6 +131,7 @@ ALL_CHECK_IDS: tuple[str, ...] = tuple(DETECTION_CHECKS.keys())
 ANOMALY_TYPE_TO_CHECK_ID: dict[str, str] = {
     "repeated_failed_authentication": "auth_failures",
     "kerberos_preauth_failures": "auth_failures",
+    "failed_then_success_authentication": "auth_failures",
     "ip_brute_force_source": "ip_behavior",
     "ip_password_spraying": "ip_behavior",
     "ip_network_scanning": "ip_behavior",
@@ -136,6 +140,7 @@ ANOMALY_TYPE_TO_CHECK_ID: dict[str, str] = {
     "suspected_traffic_flood": "traffic_burst",
     "firewall_event_burst": "traffic_burst",
     "unusual_login_hour": "behavioral_deviation",
+    "off_shift_activity": "behavioral_deviation",
     "statistical_behavioral_deviation": "behavioral_deviation",
     "ml_isolation_forest_outlier": "behavioral_deviation",
     "unusual_remote_logon": "lateral_and_endpoint",
@@ -143,6 +148,10 @@ ANOMALY_TYPE_TO_CHECK_ID: dict[str, str] = {
     "unusual_destination_fanout": "lateral_and_endpoint",
     "abnormal_firewall_denies": "lateral_and_endpoint",
     "suspicious_process_execution": "lateral_and_endpoint",
+    "new_process_execution": "lateral_and_endpoint",
+    "new_host_access": "lateral_and_endpoint",
+    "newly_discovered_host": "lateral_and_endpoint",
+    "endpoint_reconnaissance_command": "lateral_and_endpoint",
     "unusual_bulk_file_activity": "lateral_and_endpoint",
     "sensitive_file_path_access": "lateral_and_endpoint",
     "dns_nxdomain_burst": "lateral_and_endpoint",
@@ -164,6 +173,97 @@ def validate_checks(check_ids: list[str] | tuple[str, ...] | None) -> tuple[str,
 
 def list_detection_checks() -> list[dict[str, Any]]:
     return [spec.to_dict() for spec in DETECTION_CHECKS.values()]
+
+
+BEHAVIORAL_ACTIVITY_CATEGORIES: dict[str, dict[str, Any]] = {
+    "new_process_execution": {
+        "category": "new_process_execution",
+        "label": "New Process Execution",
+        "description": "First-seen and suspicious process/script executions relative to causal history.",
+        "anomaly_types": (
+            "new_process_execution",
+            "suspicious_process_execution",
+        ),
+    },
+    "new_host_access": {
+        "category": "new_host_access",
+        "label": "New Host Access",
+        "description": "First-time user-to-host access, newly discovered hosts, and unusual remote/fan-out host activity.",
+        "anomaly_types": (
+            "new_host_access",
+            "newly_discovered_host",
+            "unusual_remote_logon",
+            "unusual_host_fanout",
+        ),
+    },
+    "off_shift_activity": {
+        "category": "off_shift_activity",
+        "label": "Off-Shift Activity",
+        "description": "Activity occurring outside configured working schedules or habitual behavioral hours.",
+        "anomaly_types": (
+            "off_shift_activity",
+            "unusual_login_hour",
+        ),
+    },
+    "failed_authentication": {
+        "category": "failed_authentication",
+        "label": "Failed Authentication",
+        "description": "Repeated logon failures, Kerberos pre-auth spikes, password spraying, brute force, and fail-to-success sequences.",
+        "anomaly_types": (
+            "repeated_failed_authentication",
+            "kerberos_preauth_failures",
+            "failed_then_success_authentication",
+            "ip_brute_force_source",
+            "ip_password_spraying",
+        ),
+    },
+    "reconnaissance_discovery": {
+        "category": "reconnaissance_discovery",
+        "label": "Reconnaissance / Discovery",
+        "description": "Endpoint discovery command activity, network port scanning, and destination fan-out reconnaissance.",
+        "anomaly_types": (
+            "endpoint_reconnaissance_command",
+            "ip_network_scanning",
+            "unusual_destination_fanout",
+        ),
+    },
+}
+
+ANOMALY_TYPE_TO_CATEGORY: dict[str, str] = {
+    atype: cat_id
+    for cat_id, spec in BEHAVIORAL_ACTIVITY_CATEGORIES.items()
+    for atype in spec["anomaly_types"]
+}
+
+_CATEGORY_ALIASES: dict[str, str] = {
+    **{cat_id: cat_id for cat_id in BEHAVIORAL_ACTIVITY_CATEGORIES},
+    **{spec["label"].casefold(): cat_id for cat_id, spec in BEHAVIORAL_ACTIVITY_CATEGORIES.items()},
+    "reconnaissance": "reconnaissance_discovery",
+    "discovery": "reconnaissance_discovery",
+}
+
+
+def resolve_behavioral_category(value: Optional[str]) -> Optional[str]:
+    """Normalize and validate a behavioral activity category identifier or display label."""
+    if value is None:
+        return None
+    cleaned = str(value).strip().casefold()
+    if not cleaned:
+        return None
+    if cleaned in _CATEGORY_ALIASES:
+        return _CATEGORY_ALIASES[cleaned]
+    raise ValueError(f"Unknown behavioral activity category: {value}")
+
+
+def get_behavioral_category_metadata(anomaly_type: str) -> Optional[dict[str, str]]:
+    """Return canonical category id and label for a registered behavioral anomaly type."""
+    cat_id = ANOMALY_TYPE_TO_CATEGORY.get(str(anomaly_type).strip())
+    if not cat_id:
+        return None
+    return {
+        "category": cat_id,
+        "category_label": str(BEHAVIORAL_ACTIVITY_CATEGORIES[cat_id]["label"]),
+    }
 
 
 def check_supports_source(check_id: str, source_id: str) -> bool:

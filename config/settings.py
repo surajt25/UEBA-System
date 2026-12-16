@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -434,6 +435,50 @@ class IdentityVaultConfig:
     )
 
 
+_DAY_NAME_MAP: dict[str, int] = {
+    "0": 0, "mon": 0, "monday": 0,
+    "1": 1, "tue": 1, "tuesday": 1,
+    "2": 2, "wed": 2, "wednesday": 2,
+    "3": 3, "thu": 3, "thursday": 3,
+    "4": 4, "fri": 4, "friday": 4,
+    "5": 5, "sat": 5, "saturday": 5,
+    "6": 6, "sun": 6, "sunday": 6,
+}
+
+
+def parse_work_days(raw: str) -> tuple[int, ...]:
+    """Parse comma-separated day indices (0=Mon..6=Sun) or short/full day names."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("UEBA_WORK_DAYS must contain at least one working day (0=Mon..6=Sun).")
+    days: list[int] = []
+    for part in raw.split(","):
+        token = part.strip().lower()
+        if not token:
+            continue
+        if token not in _DAY_NAME_MAP:
+            raise ValueError(f"Invalid working day specifier '{part.strip()}'; expected 0..6 or Mon..Sun.")
+        day_num = _DAY_NAME_MAP[token]
+        if day_num not in days:
+            days.append(day_num)
+    if not days:
+        raise ValueError("UEBA_WORK_DAYS must contain at least one working day (0=Mon..6=Sun).")
+    return tuple(sorted(days))
+
+
+@dataclass(frozen=True)
+class WorkScheduleConfig:
+    """Validated working-shift schedule configuration for off-shift behavioral analysis."""
+
+    enabled: bool = get_bool_env("UEBA_WORK_SCHEDULE_ENABLED", True)
+    timezone_name: str = os.getenv("UEBA_WORK_TIMEZONE", "UTC").strip() or "UTC"
+    work_days: tuple[int, ...] = parse_work_days(os.getenv("UEBA_WORK_DAYS", "0,1,2,3,4"))
+    shift_start_hour: int = get_int_env("UEBA_WORK_SHIFT_START_HOUR", 8)
+    shift_start_minute: int = get_int_env("UEBA_WORK_SHIFT_START_MINUTE", 0)
+    shift_end_hour: int = get_int_env("UEBA_WORK_SHIFT_END_HOUR", 19)
+    shift_end_minute: int = get_int_env("UEBA_WORK_SHIFT_END_MINUTE", 0)
+    exempt_service_accounts: bool = get_bool_env("UEBA_OFF_SHIFT_EXEMPT_SERVICE_ACCOUNTS", True)
+
+
 # 8. API CONFIGURATION
 
 @dataclass(frozen=True)
@@ -482,6 +527,8 @@ class AppConfig:
     feature_store: FeatureStoreConfig = FeatureStoreConfig()
 
     identity_vault: IdentityVaultConfig = IdentityVaultConfig()
+
+    work_schedule: WorkScheduleConfig = WorkScheduleConfig()
 
     api: ApiConfig = ApiConfig()
 
@@ -714,4 +761,41 @@ def validate_app_config() -> None:
             "than the default page size."
         )
 
+    validate_work_schedule_config(settings.work_schedule)
     validate_identity_vault_config()
+
+
+def validate_work_schedule_config(
+    schedule: Optional[WorkScheduleConfig] = None,
+) -> WorkScheduleConfig:
+    """Validate IANA timezone, working days, shift bounds, and overnight shifts."""
+    cfg = schedule if schedule is not None else settings.work_schedule
+    tz_name = str(cfg.timezone_name or "").strip()
+    if not tz_name:
+        raise ValueError("Work schedule timezone_name must be a non-empty IANA timezone.")
+    try:
+        ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"Invalid IANA timezone '{tz_name}' in work schedule configuration.") from exc
+
+    if not cfg.work_days:
+        raise ValueError("Work schedule work_days must contain at least one working day (0..6).")
+    for d in cfg.work_days:
+        if isinstance(d, bool) or not isinstance(d, int) or d < 0 or d > 6:
+            raise ValueError(f"Invalid working day '{d}'; expected integers 0 (Mon) through 6 (Sun).")
+
+    for label, val, hi in (
+        ("shift_start_hour", cfg.shift_start_hour, 23),
+        ("shift_end_hour", cfg.shift_end_hour, 23),
+        ("shift_start_minute", cfg.shift_start_minute, 59),
+        ("shift_end_minute", cfg.shift_end_minute, 59),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > hi:
+            raise ValueError(f"Work schedule {label} must be an integer between 0 and {hi}.")
+
+    start_mins = cfg.shift_start_hour * 60 + cfg.shift_start_minute
+    end_mins = cfg.shift_end_hour * 60 + cfg.shift_end_minute
+    if cfg.enabled and start_mins == end_mins:
+        raise ValueError("Work schedule shift start and end times cannot be identical when enabled.")
+
+    return cfg

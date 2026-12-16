@@ -28,6 +28,7 @@ from baselines.adaptive_updater import (
     parse_utc_datetime,
 )
 from baselines.baseline_engine import BaselineEngine, BaselineLevel, EntityBaseline
+import config.settings as _settings_module
 from config.settings import settings
 from detection.anomaly_explainer import AnomalyFinding, AnomalyStore, extract_feature_vector
 from detection.detector_registry import (
@@ -36,12 +37,12 @@ from detection.detector_registry import (
     validate_checks,
 )
 from detection.ml_detector import MLAnomalyDetector
-from detection.rule_engine import RuleEngine
+from detection.rule_engine import BehavioralRuleContext, RuleEngine
 from detection.statistical_detector import StatisticalDetector
 from entities.entity_registry import EntityRegistry
 from entities.entity_relationships import EntityRelationshipEngine
 from entities.entity_resolver import EntityResolver
-from entities.identity_vault import IdentityVault
+from entities.identity_vault import IdentityVault, resolve_optional_identity_vault
 from extraction.aggregation_engine import (
     AggregationEngine,
     inspect_source_fields,
@@ -114,6 +115,44 @@ class _AlertMeta:
     last_dt: Optional[datetime]
     related_anomaly_ids: tuple[str, ...]
     is_legacy_unlinked: bool
+
+
+_PROCESS_HISTORY_SOURCES = frozenset({
+    "sysmon_windows",
+    "linux_sysmon",
+    "powershell",
+    "linux_audit",
+    "linux_audit_manager",
+})
+_HOST_HISTORY_SOURCES = frozenset({
+    "authentication",
+    "active_directory",
+    "sysmon_windows",
+    "linux_sysmon",
+    "powershell",
+    "linux_audit",
+    "linux_audit_manager",
+})
+_COMPLETENESS_SEVERITY = {"complete": 0, "unknown": 1, "incomplete": 2, "truncated": 3}
+
+
+def _worse_comp_status(a: str, b: str) -> str:
+    return a if _COMPLETENESS_SEVERITY.get(a, 1) >= _COMPLETENESS_SEVERITY.get(b, 1) else b
+
+
+def _extract_comp_for_dims(comp: dict[str, Any], target_dims: tuple[str, ...]) -> str:
+    if not isinstance(comp, dict):
+        return "unknown"
+    dims = comp.get("dimensions") or {}
+    worst = "complete"
+    if isinstance(dims, dict):
+        for k in target_dims:
+            entry = dims.get(k)
+            if isinstance(entry, dict):
+                worst = _worse_comp_status(worst, str(entry.get("status") or "unknown").lower())
+    if comp.get("slice_partial") or comp.get("legacy_unverified") or str(comp.get("overall") or "") == "unknown":
+        worst = _worse_comp_status(worst, "unknown")
+    return worst
 
 
 def _build_window_meta(
@@ -206,6 +245,7 @@ class AnalysisRunner:
         hmac_key: Optional[str] = None,
         es_client: Optional[Any] = None,
         identity_vault: Optional[IdentityVault] = None,
+        _skip_vault_missing_warning: bool = False,
     ):
         self.analytics_db_path = Path(analytics_db_path).expanduser()
         self.checkpoint_db_path = (
@@ -214,18 +254,20 @@ class AnalysisRunner:
             else self.analytics_db_path
         )
         self.hmac_key = (
-            hmac_key if hmac_key is not None else settings.feature_store.hmac_key
+            hmac_key if hmac_key is not None else _settings_module.settings.feature_store.hmac_key
         )
         self.es_client = es_client
         if identity_vault is not None:
             self.identity_vault = identity_vault
-        elif isinstance(self.hmac_key, str) and len(self.hmac_key.encode("utf-8")) >= 32:
+        else:
             vault_path = self.analytics_db_path.with_name(
                 f"{self.analytics_db_path.stem}_identity_vault.db"
             )
-            self.identity_vault = IdentityVault(hmac_key=self.hmac_key, db_path=vault_path)
-        else:
-            self.identity_vault = None
+            self.identity_vault = resolve_optional_identity_vault(
+                hmac_key=self.hmac_key,
+                db_path=vault_path,
+                warn_if_missing_key=not _skip_vault_missing_warning,
+            )
         self._lock = threading.Lock()
         self._active_sources: set[str] = set()
         self._cancel_events: dict[str, threading.Event] = {}
@@ -399,6 +441,12 @@ class AnalysisRunner:
             },
             "source_summaries": {},
             "stored_history_range": None,
+            "aggregation_completeness_warnings": [],
+            "novelty_suppressed_due_to_incomplete_history": {
+                "new_process_execution": 0,
+                "new_host_access": 0,
+                "newly_discovered_host": 0,
+            },
         }
 
         with self._db_session() as conn:
@@ -813,6 +861,329 @@ class AnalysisRunner:
         risk_tag = hashlib.blake2b(tag_payload, digest_size=8).digest()
         return is_elig, overlay, risk_tag
 
+    @staticmethod
+    def _norm_coarse_entity_type(raw_type: str) -> str:
+        t = str(raw_type or "").strip().lower()
+        if t in {"user", "human_user", "service_account", "privileged_account"}:
+            return "user"
+        if t in {"host", "workstation", "server"}:
+            return "host"
+        if t in {"network", "network_endpoint", "ip", "external_ip"}:
+            return "network"
+        return t
+
+    def _load_behavioral_novelty_history(
+        self,
+        *,
+        window_minutes: int,
+        max_end_dt: Optional[datetime],
+    ) -> dict[str, Any]:
+        """
+        Pre-load batched distinct-set, relationship-bucket, completeness metadata,
+        and host/org timeline metadata bounded strictly at `max_end_dt` for causal
+        point-in-time evaluation.
+        """
+        distinct_at_window: dict[tuple[str, str, str, float, str], set[str]] = {}
+        distinct_events: dict[tuple[str, str, str], list[tuple[float, float, frozenset[str]]]] = {}
+        rel_at_window: dict[tuple[str, str, str, float, str], set[str]] = {}
+        rel_events: dict[tuple[str, str, str], list[tuple[float, float, frozenset[str]]]] = {}
+        host_earliest_we_ts: dict[str, float] = {}
+        sorted_host_first_we_ts: list[float] = []
+        org_we_ts: list[float] = []
+        org_min_ws_prefix: list[float] = []
+        window_completeness: dict[tuple[str, str, str, float], dict[str, Any]] = {}
+        proc_incomplete_events: dict[tuple[str, str], list[tuple[float, str]]] = {}
+        host_incomplete_events: dict[tuple[str, str], list[tuple[float, str]]] = {}
+        org_host_incomplete_events: list[tuple[float, str]] = []
+        incomplete_coverage_by_source: dict[str, list[tuple[float, float, str]]] = {}
+
+        max_end_ts = max_end_dt.timestamp() if max_end_dt is not None else None
+        win_seconds = max(60, int(window_minutes) * 60)
+
+        with self._db_session() as conn:
+            has_distinct = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_window_distinct_sets'"
+                ).fetchone()
+                is not None
+            )
+            if has_distinct:
+                d_sql = """
+                    SELECT entity_type, entity_key_hash, source_id,
+                           window_start, window_end, metric_name, value_hash
+                    FROM entity_window_distinct_sets
+                    WHERE window_minutes = ?
+                      AND metric_name IN ('unique_processes', 'unique_hosts')
+                """
+                grouped_dist: dict[tuple[str, str, str, float, float, str], set[str]] = {}
+                for row in conn.execute(d_sql, (int(window_minutes),)).fetchall():
+                    ws_dt = parse_utc_datetime(row["window_start"])
+                    we_dt = parse_utc_datetime(row["window_end"])
+                    if ws_dt is None or we_dt is None:
+                        continue
+                    ws_ts = ws_dt.timestamp()
+                    we_ts = we_dt.timestamp()
+                    if max_end_ts is not None and ws_ts >= max_end_ts:
+                        continue
+                    etype = self._norm_coarse_entity_type(row["entity_type"])
+                    ehash = str(row["entity_key_hash"])
+                    sid = str(row["source_id"])
+                    mname = str(row["metric_name"])
+                    vhash = str(row["value_hash"])
+                    distinct_at_window.setdefault((etype, ehash, sid, ws_ts, mname), set()).add(vhash)
+                    grouped_dist.setdefault((etype, ehash, mname, we_ts, ws_ts, sid), set()).add(vhash)
+
+                for (etype, ehash, mname, we_ts, ws_ts, _sid), vals in grouped_dist.items():
+                    distinct_events.setdefault((etype, ehash, mname), []).append(
+                        (we_ts, ws_ts, frozenset(vals))
+                    )
+                for ev_list in distinct_events.values():
+                    ev_list.sort(key=lambda x: (x[0], x[1]))
+
+            has_rel_buckets = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_relationship_buckets'"
+                ).fetchone()
+                is not None
+            )
+            if has_rel_buckets:
+                r_sql = """
+                    SELECT source_entity_type, source_entity_hash, relation_type,
+                           target_entity_hash, source_id, bucket_start
+                    FROM entity_relationship_buckets
+                    WHERE relation_type IN ('authenticated_on', 'active_on', 'executed_process', 'ran_process')
+                """
+                grouped_rel: dict[tuple[str, str, str, float, float, str], set[str]] = {}
+                for row in conn.execute(r_sql).fetchall():
+                    b_dt = parse_utc_datetime(row["bucket_start"])
+                    if b_dt is None:
+                        continue
+                    b_ws_ts = b_dt.timestamp()
+                    # entity_relationship_buckets always uses fixed 15-minute UTC buckets.
+                    b_we_ts = (b_dt + timedelta(minutes=15)).timestamp()
+                    if max_end_ts is not None and b_ws_ts >= max_end_ts:
+                        continue
+                    aligned_ws_ts = float((int(b_ws_ts) // win_seconds) * win_seconds)
+                    src_coarse = self._norm_coarse_entity_type(row["source_entity_type"])
+                    src_hash = str(row["source_entity_hash"])
+                    rel_type = str(row["relation_type"])
+                    rel_group = "process" if rel_type in {"executed_process", "ran_process"} else "host"
+                    tgt_hash = str(row["target_entity_hash"])
+                    sid = str(row["source_id"])
+                    rel_at_window.setdefault((src_coarse, src_hash, sid, aligned_ws_ts, rel_group), set()).add(tgt_hash)
+                    grouped_rel.setdefault((src_coarse, src_hash, rel_group, b_we_ts, b_ws_ts, sid), set()).add(tgt_hash)
+
+                for (src_coarse, src_hash, rel_group, b_we_ts, b_ws_ts, _sid), vals in grouped_rel.items():
+                    rel_events.setdefault((src_coarse, src_hash, rel_group), []).append(
+                        (b_we_ts, b_ws_ts, frozenset(vals))
+                    )
+                for ev_list in rel_events.values():
+                    ev_list.sort(key=lambda x: (x[0], x[1]))
+
+            has_win = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_behavioral_windows'"
+                ).fetchone()
+                is not None
+            )
+            if has_win:
+                win_cols = {
+                    r[1]
+                    for r in conn.execute("PRAGMA table_info(entity_behavioral_windows)").fetchall()
+                }
+                extra_cols = ""
+                if "agg_distinct_counts_json" in win_cols:
+                    extra_cols += ", agg_distinct_counts_json"
+                if "aggregation_origin" in win_cols:
+                    extra_cols += ", aggregation_origin"
+                w_sql = f"""
+                    SELECT source_id, entity_type, entity_key_hash,
+                           window_start, window_end{extra_cols}
+                    FROM entity_behavioral_windows
+                    WHERE window_minutes = ?
+                """
+                org_pairs: list[tuple[float, float]] = []
+                for row in conn.execute(w_sql, (int(window_minutes),)).fetchall():
+                    ws_dt = parse_utc_datetime(row["window_start"])
+                    we_dt = parse_utc_datetime(row["window_end"])
+                    if ws_dt is None or we_dt is None:
+                        continue
+                    ws_ts = ws_dt.timestamp()
+                    we_ts = we_dt.timestamp()
+                    if max_end_ts is not None and ws_ts >= max_end_ts:
+                        continue
+                    sid = str(row["source_id"])
+                    coarse_t = self._norm_coarse_entity_type(row["entity_type"])
+                    ehash = str(row["entity_key_hash"])
+                    org_pairs.append((we_ts, ws_ts))
+                    if coarse_t == "host":
+                        prev = host_earliest_we_ts.get(ehash)
+                        if prev is None or we_ts < prev:
+                            host_earliest_we_ts[ehash] = we_ts
+
+                    comp_dict: Optional[dict[str, Any]] = None
+                    if "agg_distinct_counts_json" in win_cols and row["agg_distinct_counts_json"]:
+                        try:
+                            parsed_ad = json.loads(row["agg_distinct_counts_json"])
+                            if isinstance(parsed_ad, dict) and isinstance(parsed_ad.get("__completeness__"), dict):
+                                comp_dict = parsed_ad["__completeness__"]
+                        except Exception:
+                            comp_dict = None
+                    if comp_dict is None:
+                        origin = (
+                            str(row["aggregation_origin"] or "events").strip().lower()
+                            if "aggregation_origin" in win_cols
+                            else "events"
+                        )
+                        if origin == "es_aggregation":
+                            comp_dict = {"overall": "unknown", "legacy_unverified": True}
+                        else:
+                            comp_dict = {"overall": "complete"}
+                    window_completeness[(coarse_t, ehash, sid, ws_ts)] = comp_dict
+
+                    if sid in _PROCESS_HISTORY_SOURCES and coarse_t in {"user", "host"}:
+                        pst = _extract_comp_for_dims(comp_dict, ("unique_processes", "process_relationships"))
+                        if pst != "complete":
+                            proc_incomplete_events.setdefault((coarse_t, ehash), []).append((we_ts, pst))
+
+                    if sid in _HOST_HISTORY_SOURCES and coarse_t == "user":
+                        hst = _extract_comp_for_dims(comp_dict, ("unique_hosts", "user_host_relationships"))
+                        if hst != "complete":
+                            host_incomplete_events.setdefault((coarse_t, ehash), []).append((we_ts, hst))
+
+                    if sid in _HOST_HISTORY_SOURCES:
+                        org_st = _extract_comp_for_dims(comp_dict, ("unique_hosts", "user_host_relationships"))
+                        if org_st != "complete":
+                            org_host_incomplete_events.append((we_ts, org_st))
+
+                sorted_host_first_we_ts = sorted(host_earliest_we_ts.values())
+                org_pairs.sort(key=lambda p: p[0])
+                running_min = float("inf")
+                for we_ts, ws_ts in org_pairs:
+                    org_we_ts.append(we_ts)
+                    if ws_ts < running_min:
+                        running_min = ws_ts
+                    org_min_ws_prefix.append(running_min)
+                for ev_list in proc_incomplete_events.values():
+                    ev_list.sort(key=lambda x: x[0])
+                for ev_list in host_incomplete_events.values():
+                    ev_list.sort(key=lambda x: x[0])
+                org_host_incomplete_events.sort(key=lambda x: x[0])
+
+        if self.checkpoint_db_path and Path(self.checkpoint_db_path).exists():
+            try:
+                cp_conn = sqlite3.connect(str(self.checkpoint_db_path), timeout=10)
+                cp_conn.row_factory = sqlite3.Row
+                try:
+                    has_cov = (
+                        cp_conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='analysis_coverage'"
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_cov:
+                        for row in cp_conn.execute("""
+                            SELECT source_id, slice_start, slice_end, status
+                            FROM analysis_coverage
+                            WHERE status IN ('partial', 'incomplete', 'cancelled')
+                        """).fetchall():
+                            s_dt = parse_utc_datetime(row["slice_start"])
+                            e_dt = parse_utc_datetime(row["slice_end"])
+                            if s_dt is None or e_dt is None:
+                                continue
+                            s_ts = s_dt.timestamp()
+                            e_ts = e_dt.timestamp()
+                            if max_end_ts is not None and s_ts >= max_end_ts:
+                                continue
+                            incomplete_coverage_by_source.setdefault(str(row["source_id"]), []).append(
+                                (s_ts, e_ts, str(row["status"]))
+                            )
+                finally:
+                    cp_conn.close()
+            except Exception as exc:
+                logger.warning("Unable to inspect checkpoint analysis_coverage for completeness: %s", type(exc).__name__)
+
+        return {
+            "distinct_at_window": distinct_at_window,
+            "distinct_events": distinct_events,
+            "rel_at_window": rel_at_window,
+            "rel_events": rel_events,
+            "host_earliest_we_ts": host_earliest_we_ts,
+            "sorted_host_first_we_ts": sorted_host_first_we_ts,
+            "org_we_ts": org_we_ts,
+            "org_min_ws_prefix": org_min_ws_prefix,
+            "window_completeness": window_completeness,
+            "proc_incomplete_events": proc_incomplete_events,
+            "host_incomplete_events": host_incomplete_events,
+            "org_host_incomplete_events": org_host_incomplete_events,
+            "incomplete_coverage_by_source": incomplete_coverage_by_source,
+        }
+
+    @staticmethod
+    def _collect_prior_novelty_state(
+        events_list: list[tuple[float, float, frozenset[str]]],
+        cutoff_ts: float,
+    ) -> tuple[set[str], int]:
+        """Collect all distinct value hashes observed strictly before `cutoff_ts` (we_ts <= cutoff_ts)."""
+        prior_vals: set[str] = set()
+        prior_win_starts: set[float] = set()
+        for we_ts, ws_ts, vals in events_list:
+            if we_ts > cutoff_ts:
+                break
+            prior_vals.update(vals)
+            prior_win_starts.add(ws_ts)
+        return prior_vals, len(prior_win_starts)
+
+    @staticmethod
+    def _evaluate_mixed_novelty_dimension(
+        *,
+        distinct_at_window: dict[tuple[str, str, str, float, str], set[str]],
+        distinct_events: dict[tuple[str, str, str], list[tuple[float, float, frozenset[str]]]],
+        rel_at_window: dict[tuple[str, str, str, float, str], set[str]],
+        rel_events: dict[tuple[str, str, str], list[tuple[float, float, frozenset[str]]]],
+        entity_type: str,
+        entity_hash: str,
+        source_id: str,
+        t_i_ts: float,
+        distinct_metric: str,
+        rel_group: str,
+        flagged_dist_hashes: set[str],
+        flagged_rel_hashes: set[str],
+    ) -> tuple[int, int, int, set[str], set[str]]:
+        """
+        Evaluate strictly causal novelty across both `entity_window_distinct_sets`
+        (distinct_value HMAC namespace) and `entity_relationship_buckets`
+        (entity HMAC namespace) while keeping both hash namespaces strictly separate.
+        """
+        cur_dist = distinct_at_window.get((entity_type, entity_hash, source_id, t_i_ts, distinct_metric)) or set()
+        cur_rel = rel_at_window.get((entity_type, entity_hash, source_id, t_i_ts, rel_group)) or set()
+
+        prior_d_vals, prior_d_wins = AnalysisRunner._collect_prior_novelty_state(
+            distinct_events.get((entity_type, entity_hash, distinct_metric), []),
+            t_i_ts,
+        )
+        prior_r_vals, prior_r_wins = AnalysisRunner._collect_prior_novelty_state(
+            rel_events.get((entity_type, entity_hash, rel_group), []),
+            t_i_ts,
+        )
+
+        novel_d = (cur_dist - prior_d_vals - flagged_dist_hashes) if cur_dist else set()
+        novel_r = (cur_rel - prior_r_vals - flagged_rel_hashes) if cur_rel else set()
+
+        prior_count = max(len(prior_d_vals), len(prior_r_vals))
+        prior_wins = max(prior_d_wins, prior_r_wins)
+
+        if cur_dist and cur_rel:
+            novel_count = min(len(novel_d), len(novel_r))
+        elif cur_dist:
+            novel_count = len(novel_d)
+        elif cur_rel:
+            novel_count = len(novel_r)
+        else:
+            novel_count = 0
+
+        return novel_count, prior_count, prior_wins, novel_d, novel_r
+
     def _execute_job(
         self,
         analysis_id: str,
@@ -864,6 +1235,12 @@ class AnalysisRunner:
             },
             "source_summaries": {},
             "stored_history_range": None,
+            "aggregation_completeness_warnings": [],
+            "novelty_suppressed_due_to_incomplete_history": {
+                "new_process_execution": 0,
+                "new_host_access": 0,
+                "newly_discovered_host": 0,
+            },
         }
         self._update_job_record(analysis_id, metadata, 0, 0, status_val="running")
 
@@ -951,6 +1328,12 @@ class AnalysisRunner:
                     "unavailable_fields": [],
                     "telemetry_profile": "standard",
                     "check_statuses": check_statuses,
+                    "aggregation_completeness": {
+                        "status": "complete",
+                        "incomplete_window_count": 0,
+                        "impacted_dimensions": [],
+                        "diagnostics": [],
+                    },
                 }
                 metadata["source_summaries"][sid] = src_summary
 
@@ -969,10 +1352,7 @@ class AnalysisRunner:
 
                 use_agg = False
                 field_res = None
-                if scope.query_strategy == "aggregation_first":
-                    use_agg = True
-                    field_res = inspect_source_fields(active_es_client, sid)
-                elif scope.query_strategy == "auto" and supports_aggregation_first(active_es_client, sid):
+                if scope.query_strategy in {"auto", "aggregation_first"} and supports_aggregation_first(active_es_client, sid):
                     use_agg = True
                     field_res = inspect_source_fields(active_es_client, sid)
 
@@ -1093,6 +1473,34 @@ class AnalysisRunner:
                         metadata["progress"]["verification_queries"] += agg_out.verification_queries
                         events_processed += agg_out.events_matched
                         touched_entities.update(agg_out.touched_entities)
+
+                        if agg_out.completeness_status != "complete" or agg_out.incomplete_dimensions:
+                            comp_sum = src_summary["aggregation_completeness"]
+                            comp_sum["status"] = _worse_comp_status(
+                                comp_sum["status"],
+                                agg_out.completeness_status,
+                            )
+                            comp_sum["incomplete_window_count"] += len(
+                                {
+                                    (d.get("entity_key_hash"), d.get("window_start"))
+                                    for d in agg_out.incomplete_dimensions
+                                }
+                            )
+                            dims_union = set(comp_sum["impacted_dimensions"])
+                            for d in agg_out.incomplete_dimensions:
+                                dims_union.add(str(d.get("behavioral_dimension") or "unknown"))
+                                if len(comp_sum["diagnostics"]) < 50:
+                                    comp_sum["diagnostics"].append(dict(d))
+                            comp_sum["impacted_dimensions"] = sorted(dims_union)
+                            warn_entry = {
+                                "source_id": sid,
+                                "completeness": agg_out.completeness_status,
+                                "slice_start": agg_out.slice_start,
+                                "slice_end": agg_out.slice_end,
+                                "impacted_dimensions": comp_sum["impacted_dimensions"],
+                            }
+                            if warn_entry not in metadata["aggregation_completeness_warnings"]:
+                                metadata["aggregation_completeness_warnings"].append(warn_entry)
 
                         if agg_out.partial or agg_out.timed_out or agg_out.shard_failures > 0:
                             any_partial_source = True
@@ -1543,6 +1951,25 @@ class AnalysisRunner:
 
             run_stat_check = "behavioral_deviation" in enabled_checks_set or "ip_behavior" in enabled_checks_set
             run_ml_check = "behavioral_deviation" in enabled_checks_set
+            novelty_history = self._load_behavioral_novelty_history(
+                window_minutes=scope.window_minutes,
+                max_end_dt=score_end_dt if not unbounded_rescore else None,
+            )
+            distinct_at_window = novelty_history["distinct_at_window"]
+            distinct_events = novelty_history["distinct_events"]
+            rel_at_window = novelty_history["rel_at_window"]
+            rel_events = novelty_history["rel_events"]
+            host_earliest_we_ts = novelty_history["host_earliest_we_ts"]
+            sorted_host_first_we_ts = novelty_history["sorted_host_first_we_ts"]
+            org_we_ts = novelty_history["org_we_ts"]
+            org_min_ws_prefix = novelty_history["org_min_ws_prefix"]
+            window_completeness = novelty_history["window_completeness"]
+            proc_incomplete_events = novelty_history["proc_incomplete_events"]
+            host_incomplete_events = novelty_history["host_incomplete_events"]
+            org_host_incomplete_events = novelty_history["org_host_incomplete_events"]
+            incomplete_coverage_by_source = novelty_history["incomplete_coverage_by_source"]
+            triggered_new_hosts: set[str] = set()
+            active_work_schedule = _settings_module.settings.work_schedule
             job_current_anomalies_for_cross: list[AnomalyFinding] = []
 
             # Evaluate every eligible window in [score_start, score_end) using strictly causal history
@@ -1553,6 +1980,10 @@ class AnalysisRunner:
                 subtype = entity_subtypes.get(entity_hash, entity_type)
                 entity_anomalies: list[AnomalyFinding] = []
                 entity_windows_scored: list[dict[str, Any]] = []
+                flagged_proc_dist_hashes: set[str] = set()
+                flagged_proc_rel_hashes: set[str] = set()
+                flagged_host_dist_hashes: set[str] = set()
+                flagged_host_rel_hashes: set[str] = set()
 
                 for sid in selected_sources:
                     window_metas = entity_windows_cache.get((entity_type, entity_hash, sid))
@@ -1577,6 +2008,8 @@ class AnalysisRunner:
 
                     starts_ts = [m.ws_ts for m in window_metas]
                     level = self._level_for_entity(entity_type, subtype)
+                    last_seq_consumed_we_ts: float = float("-inf")
+                    seq_lookback_sec = float(rule_engine.config.auth_sequence_lookback_minutes * 60)
 
                     ml_model: Optional[MLAnomalyDetector] = None
                     ml_last_config_key: Optional[tuple[Any, ...]] = None
@@ -1685,13 +2118,230 @@ class AnalysisRunner:
                             cached_own_base, peer_base, org_base
                         )
 
+                        # Build strictly causal behavioral context for novelty, off-shift, and sequence rules
+                        def _prior_incomplete_status(
+                            events_list: list[tuple[float, str]],
+                            cutoff_ts: float,
+                            relevant_sources: frozenset[str],
+                        ) -> str:
+                            st = "complete"
+                            for we_ts, ev_st in events_list:
+                                if we_ts > cutoff_ts:
+                                    break
+                                st = _worse_comp_status(st, ev_st)
+                            for r_sid in relevant_sources:
+                                if r_sid not in selected_sources:
+                                    continue
+                                for s_ts, _e_ts, cov_st in incomplete_coverage_by_source.get(r_sid, []):
+                                    if s_ts < cutoff_ts:
+                                        st = _worse_comp_status(st, "unknown" if cov_st in {"partial", "incomplete", "cancelled"} else cov_st)
+                            return st
+
+                        cur_win_comp = window_completeness.get(
+                            (entity_type, entity_hash, sid, t_i_ts),
+                            {"overall": "complete"},
+                        )
+                        cur_proc_comp = (
+                            _extract_comp_for_dims(cur_win_comp, ("unique_processes", "process_relationships"))
+                            if entity_type in {"user", "host"}
+                            else "complete"
+                        )
+                        cur_host_comp = (
+                            _extract_comp_for_dims(cur_win_comp, ("unique_hosts", "user_host_relationships"))
+                            if entity_type == "user"
+                            else "complete"
+                        )
+                        disc_comp = (
+                            _extract_comp_for_dims(cur_win_comp, ("discovery_commands",))
+                            if entity_type in {"user", "host"}
+                            else "complete"
+                        )
+
+                        proc_hist_status = (
+                            _prior_incomplete_status(
+                                proc_incomplete_events.get((entity_type, entity_hash), []),
+                                t_i_ts,
+                                _PROCESS_HISTORY_SOURCES,
+                            )
+                            if entity_type in {"user", "host"}
+                            else "complete"
+                        )
+                        proc_hist_complete = proc_hist_status == "complete"
+
+                        host_hist_status = (
+                            _prior_incomplete_status(
+                                host_incomplete_events.get((entity_type, entity_hash), []),
+                                t_i_ts,
+                                _HOST_HISTORY_SOURCES,
+                            )
+                            if entity_type == "user"
+                            else "complete"
+                        )
+                        host_hist_complete = host_hist_status == "complete"
+
+                        org_host_hist_status = (
+                            _prior_incomplete_status(
+                                org_host_incomplete_events,
+                                t_i_ts,
+                                _HOST_HISTORY_SOURCES,
+                            )
+                            if entity_type == "host"
+                            else "complete"
+                        )
+                        org_host_hist_complete = org_host_hist_status == "complete"
+
+                        novel_proc_count = 0
+                        prior_proc_count = 0
+                        prior_proc_wins = 0
+                        novel_proc_dist_vals: set[str] = set()
+                        novel_proc_rel_vals: set[str] = set()
+                        if entity_type in {"user", "host"}:
+                            (
+                                novel_proc_count,
+                                prior_proc_count,
+                                prior_proc_wins,
+                                novel_proc_dist_vals,
+                                novel_proc_rel_vals,
+                            ) = self._evaluate_mixed_novelty_dimension(
+                                distinct_at_window=distinct_at_window,
+                                distinct_events=distinct_events,
+                                rel_at_window=rel_at_window,
+                                rel_events=rel_events,
+                                entity_type=entity_type,
+                                entity_hash=entity_hash,
+                                source_id=sid,
+                                t_i_ts=t_i_ts,
+                                distinct_metric="unique_processes",
+                                rel_group="process",
+                                flagged_dist_hashes=flagged_proc_dist_hashes,
+                                flagged_rel_hashes=flagged_proc_rel_hashes,
+                            )
+                            if (
+                                not proc_hist_complete
+                                and novel_proc_count > 0
+                                and prior_proc_wins >= rule_engine.config.min_prior_process_windows
+                                and prior_proc_count >= 1
+                            ):
+                                metadata["novelty_suppressed_due_to_incomplete_history"]["new_process_execution"] += 1
+
+                        novel_host_count = 0
+                        prior_host_count = 0
+                        prior_host_wins = 0
+                        novel_host_dist_vals: set[str] = set()
+                        novel_host_rel_vals: set[str] = set()
+                        if entity_type == "user":
+                            (
+                                novel_host_count,
+                                prior_host_count,
+                                prior_host_wins,
+                                novel_host_dist_vals,
+                                novel_host_rel_vals,
+                            ) = self._evaluate_mixed_novelty_dimension(
+                                distinct_at_window=distinct_at_window,
+                                distinct_events=distinct_events,
+                                rel_at_window=rel_at_window,
+                                rel_events=rel_events,
+                                entity_type=entity_type,
+                                entity_hash=entity_hash,
+                                source_id=sid,
+                                t_i_ts=t_i_ts,
+                                distinct_metric="unique_hosts",
+                                rel_group="host",
+                                flagged_dist_hashes=flagged_host_dist_hashes,
+                                flagged_rel_hashes=flagged_host_rel_hashes,
+                            )
+                            if (
+                                not host_hist_complete
+                                and novel_host_count > 0
+                                and prior_host_wins >= rule_engine.config.min_prior_host_access_windows
+                                and prior_host_count >= 1
+                            ):
+                                metadata["novelty_suppressed_due_to_incomplete_history"]["new_host_access"] += 1
+
+                        is_new_host_here = False
+                        org_prior_wins_before = 0
+                        org_prior_days_before = 0.0
+                        org_prior_hosts_before = 0
+                        if entity_type == "host" and entity_hash not in triggered_new_hosts:
+                            earliest_we = host_earliest_we_ts.get(entity_hash)
+                            if earliest_we is not None and abs(earliest_we - meta.we_ts) < 1e-6:
+                                is_new_host_here = True
+                                org_prior_wins_before = bisect_right(org_we_ts, t_i_ts)
+                                if org_prior_wins_before > 0:
+                                    earliest_org_ws = org_min_ws_prefix[org_prior_wins_before - 1]
+                                    org_prior_days_before = max(0.0, (t_i_ts - earliest_org_ws) / 86400.0)
+                                org_prior_hosts_before = bisect_right(sorted_host_first_we_ts, t_i_ts)
+                                if (
+                                    not org_host_hist_complete
+                                    and org_prior_wins_before >= rule_engine.config.min_org_prior_windows_for_new_host
+                                    and org_prior_days_before >= rule_engine.config.min_org_prior_days_for_new_host
+                                    and org_prior_hosts_before >= rule_engine.config.min_org_prior_hosts_for_new_host
+                                ):
+                                    metadata["novelty_suppressed_due_to_incomplete_history"]["newly_discovered_host"] += 1
+
+                        prior_seq_fails = 0.0
+                        seq_lower_ts = t_i_ts - seq_lookback_sec
+                        for pm_idx in range(idx - 1, -1, -1):
+                            pm = window_metas[pm_idx]
+                            if pm.ws_ts < seq_lower_ts:
+                                break
+                            if pm.we_ts > t_i_ts or pm.we_ts <= last_seq_consumed_we_ts:
+                                continue
+                            pm_counters = pm.win.get("counters", {})
+                            if entity_type == "network":
+                                prior_seq_fails += float(pm_counters.get("ip_auth_failures", 0) or 0)
+                            else:
+                                prior_seq_fails += float(pm_counters.get("failed_logons", 0) or 0)
+
+                        rule_ctx = BehavioralRuleContext(
+                            entity_subtype=subtype,
+                            work_schedule=active_work_schedule,
+                            novel_process_count=novel_proc_count,
+                            prior_process_count=prior_proc_count,
+                            prior_process_windows=prior_proc_wins,
+                            novel_host_access_count=novel_host_count,
+                            prior_host_access_count=prior_host_count,
+                            prior_host_access_windows=prior_host_wins,
+                            is_newly_discovered_host=is_new_host_here,
+                            org_prior_windows_before=org_prior_wins_before,
+                            org_prior_days_before=org_prior_days_before,
+                            org_prior_hosts_before=org_prior_hosts_before,
+                            prior_failed_logons_in_sequence_window=prior_seq_fails,
+                            sequence_lookback_minutes=rule_engine.config.auth_sequence_lookback_minutes,
+                            process_history_complete=proc_hist_complete,
+                            process_history_status=proc_hist_status,
+                            current_process_completeness=cur_proc_comp,
+                            host_access_history_complete=host_hist_complete,
+                            host_access_history_status=host_hist_status,
+                            current_host_access_completeness=cur_host_comp,
+                            org_host_history_complete=org_host_hist_complete,
+                            org_host_history_status=org_host_hist_status,
+                            discovery_completeness=disc_comp,
+                        )
+
                         step_findings: list[AnomalyFinding] = []
                         # 1) Rule-based checks always continue when required window evidence is present
                         rule_hits = rule_engine.evaluate_window(
                             win,
                             baseline=effective_baseline,
                             enabled_checks=enabled_checks_set,
+                            context=rule_ctx,
                         )
+                        for rh in rule_hits:
+                            if rh.anomaly_type == "new_process_execution" and novel_proc_count > 0:
+                                if novel_proc_dist_vals:
+                                    flagged_proc_dist_hashes.update(novel_proc_dist_vals)
+                                if novel_proc_rel_vals:
+                                    flagged_proc_rel_hashes.update(novel_proc_rel_vals)
+                            elif rh.anomaly_type == "new_host_access" and novel_host_count > 0:
+                                if novel_host_dist_vals:
+                                    flagged_host_dist_hashes.update(novel_host_dist_vals)
+                                if novel_host_rel_vals:
+                                    flagged_host_rel_hashes.update(novel_host_rel_vals)
+                            elif rh.anomaly_type == "newly_discovered_host":
+                                triggered_new_hosts.add(entity_hash)
+                            elif rh.anomaly_type == "failed_then_success_authentication":
+                                last_seq_consumed_we_ts = meta.we_ts
                         step_findings.extend(rule_hits)
                         for cid in compatible:
                             if cid != "behavioral_deviation" and check_statuses.get(cid) != "unsupported_by_source":

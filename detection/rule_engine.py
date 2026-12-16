@@ -8,8 +8,12 @@ baseline context to avoid rigid one-size-fits-all static alerting.
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
+from baselines.adaptive_updater import parse_utc_datetime
 from baselines.baseline_engine import EntityBaseline
+import config.settings as _settings_module
+from config.settings import WorkScheduleConfig, validate_work_schedule_config
 from detection.anomaly_explainer import AnomalyFinding, extract_feature_vector
 from detection.detector_registry import ANOMALY_TYPE_TO_CHECK_ID
 
@@ -40,6 +44,95 @@ class RuleConfig:
     traffic_http_requests_threshold: int = 250
     traffic_flow_events_threshold: int = 300
     firewall_event_burst_threshold: int = 250
+    min_prior_process_windows: int = 5
+    min_prior_host_access_windows: int = 5
+    min_org_prior_windows_for_new_host: int = 12
+    min_org_prior_days_for_new_host: float = 2.0
+    min_org_prior_hosts_for_new_host: int = 2
+    auth_sequence_fail_threshold: int = 3
+    auth_sequence_lookback_minutes: int = 60
+    discovery_commands_threshold: int = 3
+    discovery_categories_threshold: int = 2
+    off_shift_rare_prob_threshold: float = 0.02
+    off_shift_learned_override_prob: float = 0.08
+
+
+@dataclass(frozen=True)
+class BehavioralRuleContext:
+    """Strictly causal historical context supplied for point-in-time rule evaluation."""
+
+    entity_subtype: Optional[str] = None
+    work_schedule: Optional[WorkScheduleConfig] = None
+    novel_process_count: int = 0
+    prior_process_count: int = 0
+    prior_process_windows: int = 0
+    novel_host_access_count: int = 0
+    prior_host_access_count: int = 0
+    prior_host_access_windows: int = 0
+    is_newly_discovered_host: bool = False
+    org_prior_windows_before: int = 0
+    org_prior_days_before: float = 0.0
+    org_prior_hosts_before: int = 0
+    prior_failed_logons_in_sequence_window: float = 0.0
+    sequence_lookback_minutes: int = 60
+    process_history_complete: bool = True
+    process_history_status: str = "complete"
+    current_process_completeness: str = "complete"
+    host_access_history_complete: bool = True
+    host_access_history_status: str = "complete"
+    current_host_access_completeness: str = "complete"
+    org_host_history_complete: bool = True
+    org_host_history_status: str = "complete"
+    discovery_completeness: str = "complete"
+
+
+def evaluate_work_schedule(
+    timestamp: datetime | str,
+    schedule: WorkScheduleConfig,
+) -> dict[str, Any]:
+    """
+    Evaluate whether a UTC timestamp falls within a configured local IANA timezone
+    working schedule, supporting both daytime and overnight shifts.
+    """
+    validated = validate_work_schedule_config(schedule)
+    dt_utc = parse_utc_datetime(timestamp)
+    if dt_utc is None:
+        dt_utc = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+    tz = ZoneInfo(validated.timezone_name)
+    local_dt = dt_utc.astimezone(tz)
+    weekday = local_dt.weekday()
+    cur_mins = local_dt.hour * 60 + local_dt.minute
+    start_mins = validated.shift_start_hour * 60 + validated.shift_start_minute
+    end_mins = validated.shift_end_hour * 60 + validated.shift_end_minute
+    is_overnight = start_mins > end_mins
+    work_days_set = set(validated.work_days)
+
+    if not validated.enabled:
+        in_shift = True
+    elif not is_overnight:
+        in_shift = (weekday in work_days_set) and (start_mins <= cur_mins < end_mins)
+    else:
+        if cur_mins >= start_mins:
+            in_shift = weekday in work_days_set
+        elif cur_mins < end_mins:
+            prev_day = (weekday - 1) % 7
+            in_shift = prev_day in work_days_set
+        else:
+            in_shift = False
+
+    return {
+        "enabled": validated.enabled,
+        "in_shift": in_shift,
+        "is_overnight": is_overnight,
+        "timezone": validated.timezone_name,
+        "local_timestamp": local_dt.isoformat(),
+        "local_hour": local_dt.hour,
+        "local_minute": local_dt.minute,
+        "local_weekday": weekday,
+        "work_days": list(validated.work_days),
+        "shift_start": f"{validated.shift_start_hour:02d}:{validated.shift_start_minute:02d}",
+        "shift_end": f"{validated.shift_end_hour:02d}:{validated.shift_end_minute:02d}",
+    }
 
 
 MITRE_ATTACK_MAP: dict[str, dict[str, str]] = {
@@ -133,20 +226,60 @@ MITRE_ATTACK_MAP: dict[str, dict[str, str]] = {
         "technique_id": "T1498",
         "technique_name": "Network Denial of Service",
     },
+    "new_process_execution": {
+        "tactic": "Execution",
+        "technique_id": "T1204",
+        "technique_name": "User Execution (New Process)",
+    },
+    "new_host_access": {
+        "tactic": "Lateral Movement",
+        "technique_id": "T1021",
+        "technique_name": "Remote Services (First-Time Host Access)",
+    },
+    "newly_discovered_host": {
+        "tactic": "Discovery",
+        "technique_id": "T1018",
+        "technique_name": "Remote System Discovery (New Host)",
+    },
+    "off_shift_activity": {
+        "tactic": "Initial Access",
+        "technique_id": "T1078",
+        "technique_name": "Valid Accounts (Off-Shift Activity)",
+    },
+    "failed_then_success_authentication": {
+        "tactic": "Credential Access",
+        "technique_id": "T1110",
+        "technique_name": "Brute Force (Failure-to-Success Sequence)",
+    },
+    "endpoint_reconnaissance_command": {
+        "tactic": "Discovery",
+        "technique_id": "T1087",
+        "technique_name": "Account and System Discovery",
+    },
 }
 
 
 class RuleEngine:
     """Evaluates contextual behavioral rules against entity feature windows."""
 
-    def __init__(self, config: Optional[RuleConfig] = None):
+    def __init__(
+        self,
+        config: Optional[RuleConfig] = None,
+        work_schedule: Optional[WorkScheduleConfig] = None,
+    ):
         self.config = config if config is not None else RuleConfig()
+        self.work_schedule = (
+            validate_work_schedule_config(work_schedule)
+            if work_schedule is not None
+            else validate_work_schedule_config(_settings_module.settings.work_schedule)
+        )
 
     def evaluate_window(
         self,
         window: dict[str, Any],
         baseline: Optional[EntityBaseline] = None,
         enabled_checks: Optional[frozenset[str]] = None,
+        context: Optional[BehavioralRuleContext] = None,
     ) -> list[AnomalyFinding]:
         features = extract_feature_vector(window)
         source_id = str(window["source_id"])
@@ -440,5 +573,310 @@ class RuleEngine:
                         {fw_key: {"observed": fw_total, "baseline_p95": base_fw_p95, "threshold": self.config.firewall_event_burst_threshold}},
                         extra_baseline_meta={"telemetry_basis": "firewall_event_counts_only"},
                     )
+
+        # 11. Failed authentication followed by successful logon (user or IP only)
+        # Note: Cross-window history enforces strict fail_window.end <= success_window.start
+        # causality, whereas co-occurring failures and successes inside the same 15-minute
+        # counter bucket cannot establish exact sub-bucket ordering. Host entities are
+        # excluded so unrelated users sharing a host are never correlated together.
+        if entity_type in {"user", "human_user", "service_account", "privileged_account", "network"}:
+            prior_seq_fails = context.prior_failed_logons_in_sequence_window if context else 0.0
+            seq_lookback = context.sequence_lookback_minutes if context else self.config.auth_sequence_lookback_minutes
+            if entity_type == "network":
+                cur_seq_succ = features.get("ip_auth_success", 0.0)
+                cur_seq_fail = features.get("ip_auth_failures", 0.0)
+            else:
+                cur_seq_succ = features.get("successful_logons", 0.0)
+                cur_seq_fail = failed_logons
+            total_seq_fails = cur_seq_fail + prior_seq_fails
+            if cur_seq_succ >= 1.0 and total_seq_fails >= self.config.auth_sequence_fail_threshold:
+                seq_score = min(
+                    1.0,
+                    0.62 + 0.03 * max(0.0, total_seq_fails - self.config.auth_sequence_fail_threshold),
+                )
+                _add(
+                    "failed_then_success_authentication",
+                    seq_score,
+                    (
+                        f"Successful authentication ({int(cur_seq_succ)}) following or co-occurring with "
+                        f"{int(total_seq_fails)} failed attempts within {int(seq_lookback)}m "
+                        f"(exact intra-window sub-bucket order unavailable in 15m aggregates)."
+                    ),
+                    {
+                        "failed_attempts": {"observed": total_seq_fails, "threshold": self.config.auth_sequence_fail_threshold},
+                        "successful_logons": {"observed": cur_seq_succ},
+                    },
+                    conf=max(0.70, baseline_conf),
+                    extra_baseline_meta={
+                        "sequence_lookback_minutes": int(seq_lookback),
+                        "ordering_granularity": "cross_window_causal_or_intra_window_15m_cooccurrence",
+                        "prior_window_failures": float(prior_seq_fails),
+                        "same_window_failures": float(cur_seq_fail),
+                        "cross_window_order_established": bool(prior_seq_fails >= self.config.auth_sequence_fail_threshold),
+                    },
+                )
+
+        # 12. Endpoint reconnaissance command indicators (counts & category hashes only; zero raw cmdlines)
+        disc_cmds = features.get("discovery_command_executions", 0.0)
+        disc_cats = features.get("unique_discovery_categories", 0.0)
+        disc_domain = features.get("discovery_domain_commands", 0.0)
+        if disc_cmds > 0 and (
+            disc_cmds >= self.config.discovery_commands_threshold
+            or disc_cats >= self.config.discovery_categories_threshold
+            or disc_domain >= 1.0
+        ):
+            base_disc_p95 = (
+                baseline.feature_stats["discovery_command_executions"].p95
+                if baseline and "discovery_command_executions" in baseline.feature_stats
+                else 0.0
+            )
+            if disc_cmds > base_disc_p95:
+                disc_score = min(1.0, 0.56 + 0.05 * disc_cmds + 0.06 * max(0.0, disc_cats - 1.0))
+                disc_devs: dict[str, dict[str, Any]] = {
+                    "discovery_command_executions": {"observed": disc_cmds, "baseline_p95": base_disc_p95},
+                    "unique_discovery_categories": {"observed": disc_cats},
+                }
+                for cat_key in (
+                    "discovery_account_commands",
+                    "discovery_domain_commands",
+                    "discovery_network_commands",
+                    "discovery_host_commands",
+                    "discovery_service_commands",
+                ):
+                    if features.get(cat_key, 0.0) > 0:
+                        disc_devs[cat_key] = {"observed": features[cat_key]}
+                disc_conf = max(0.65, baseline_conf)
+                disc_meta: Optional[dict[str, Any]] = None
+                disc_comp = context.discovery_completeness if context is not None else "complete"
+                if disc_comp != "complete":
+                    disc_conf = min(disc_conf, 0.58)
+                    disc_meta = {
+                        "aggregation_completeness": {
+                            "status": disc_comp,
+                            "impacted_dimension": "discovery_commands",
+                        }
+                    }
+                _add(
+                    "endpoint_reconnaissance_command",
+                    disc_score,
+                    f"Endpoint discovery command indicators ({int(disc_cmds)} executions across {int(max(disc_cats, 1))} categories).",
+                    disc_devs,
+                    conf=disc_conf,
+                    extra_baseline_meta=disc_meta,
+                )
+
+        # 13. Off-shift activity (configured IANA schedule + learned temporal distribution)
+        if entity_type in {"user", "human_user", "privileged_account", "service_account"}:
+            subtype = (
+                (context.entity_subtype if context and context.entity_subtype else None)
+                or str(window.get("entity_subtype") or entity_type)
+            ).strip().lower()
+            total_activity = (
+                auth_events
+                + features.get("process_events", 0.0)
+                + features.get("file_events", 0.0)
+                + features.get("network_connections", 0.0)
+                + float(window.get("event_count", 0) or 0)
+            )
+            active_sched = (
+                validate_work_schedule_config(context.work_schedule)
+                if context and context.work_schedule is not None
+                else self.work_schedule
+            )
+            if total_activity > 0 and not (
+                subtype == "service_account" and active_sched.exempt_service_accounts
+            ):
+                sched_eval = evaluate_work_schedule(win_start, active_sched)
+                win_dt = parse_utc_datetime(win_start) or datetime.fromisoformat(
+                    win_start.replace("Z", "+00:00")
+                )
+                has_est_temporal = bool(
+                    baseline is not None
+                    and baseline.confidence.learning_status == "established"
+                    and baseline.temporal_distribution.sample_count > 0
+                )
+                hour_prob = (
+                    baseline.temporal_distribution.hour_probability(win_dt.hour)
+                    if has_est_temporal and baseline is not None
+                    else None
+                )
+                day_prob = (
+                    baseline.temporal_distribution.day_probability(win_dt.weekday())
+                    if has_est_temporal and baseline is not None
+                    else None
+                )
+                off_schedule = bool(sched_eval["enabled"] and not sched_eval["in_shift"])
+                habitual_override = bool(
+                    has_est_temporal
+                    and hour_prob is not None
+                    and day_prob is not None
+                    and hour_prob > self.config.off_shift_learned_override_prob
+                    and day_prob > self.config.off_shift_learned_override_prob
+                )
+                learned_rare_day = bool(
+                    has_est_temporal
+                    and day_prob is not None
+                    and day_prob <= self.config.off_shift_rare_prob_threshold
+                )
+                learned_rare_non_auth_hour = bool(
+                    has_est_temporal
+                    and hour_prob is not None
+                    and hour_prob <= self.config.off_shift_rare_prob_threshold
+                    and auth_events == 0.0
+                )
+
+                should_trigger_off_shift = (off_schedule and not habitual_override) or (
+                    not off_schedule and (learned_rare_day or learned_rare_non_auth_hour)
+                )
+                if should_trigger_off_shift:
+                    elevated_ops = bool(
+                        rdp_logons >= 1.0
+                        or failed_logons >= 1.0
+                        or features.get("process_executions", 0.0) >= 1.0
+                        or disc_cmds >= 1.0
+                    )
+                    if has_est_temporal and (
+                        (hour_prob is not None and hour_prob <= self.config.off_shift_rare_prob_threshold)
+                        or (day_prob is not None and day_prob <= self.config.off_shift_rare_prob_threshold)
+                    ):
+                        off_score = 0.68 if off_schedule else 0.55
+                        off_conf = max(0.65, baseline.confidence.score if baseline else 0.65)
+                        basis = "configured_schedule_and_learned_temporal" if off_schedule else "learned_temporal_distribution"
+                    elif has_est_temporal:
+                        off_score = 0.55
+                        off_conf = max(0.60, baseline.confidence.score if baseline else 0.60)
+                        basis = "configured_schedule_with_low_temporal_history"
+                    else:
+                        off_score = 0.52 if elevated_ops else 0.40
+                        off_conf = 0.55 if elevated_ops else 0.45
+                        basis = "configured_schedule_only"
+
+                    off_devs: dict[str, dict[str, Any]] = {
+                        "off_shift": {
+                            "observed": 1.0,
+                            "local_hour": sched_eval["local_hour"],
+                            "local_weekday": sched_eval["local_weekday"],
+                            "timezone": sched_eval["timezone"],
+                        }
+                    }
+                    if hour_prob is not None:
+                        off_devs["utc_hour_probability"] = {"observed": round(hour_prob, 4)}
+                    if day_prob is not None:
+                        off_devs["utc_day_probability"] = {"observed": round(day_prob, 4)}
+                    _add(
+                        "off_shift_activity",
+                        off_score,
+                        f"User activity outside expected working schedule ({sched_eval['local_timestamp']} in {sched_eval['timezone']}; basis={basis}).",
+                        off_devs,
+                        conf=off_conf,
+                        extra_baseline_meta={"off_shift_basis": basis, "schedule": sched_eval},
+                    )
+
+        # 14. First-seen process execution (user or host entities; strictly causal prior history + cold-start + completeness guard)
+        if (
+            entity_type in {"user", "host"}
+            and context is not None
+            and context.process_history_complete
+            and context.novel_process_count > 0
+            and context.prior_process_windows >= self.config.min_prior_process_windows
+            and context.prior_process_count >= 1
+        ):
+            has_script = features.get("script_interpreter_executions", 0.0) > 0
+            proc_score = min(
+                1.0,
+                (0.62 if has_script else 0.52) + 0.04 * max(0, context.novel_process_count - 1),
+            )
+            proc_conf = max(0.62, baseline_conf)
+            proc_meta: Optional[dict[str, Any]] = None
+            if context.current_process_completeness != "complete":
+                proc_conf = min(proc_conf, 0.60)
+                proc_meta = {
+                    "aggregation_completeness": {
+                        "prior_history_status": context.process_history_status,
+                        "current_window_status": context.current_process_completeness,
+                        "impacted_dimension": "unique_processes",
+                    }
+                }
+            _add(
+                "new_process_execution",
+                proc_score,
+                f"First-seen execution of {context.novel_process_count} process(es) relative to {context.prior_process_count} historically observed processes.",
+                {
+                    "novel_processes": {
+                        "observed": float(context.novel_process_count),
+                        "prior_distinct_processes": float(context.prior_process_count),
+                        "prior_windows": float(context.prior_process_windows),
+                    }
+                },
+                conf=proc_conf,
+                extra_baseline_meta=proc_meta,
+            )
+
+        # 15. First-time user-to-host access (strictly causal prior history + cold-start + completeness guard)
+        if (
+            entity_type == "user"
+            and context is not None
+            and context.host_access_history_complete
+            and context.novel_host_access_count > 0
+            and context.prior_host_access_windows >= self.config.min_prior_host_access_windows
+            and context.prior_host_access_count >= 1
+        ):
+            is_remote_or_explicit = bool(
+                rdp_logons > 0 or features.get("explicit_credential_logons", 0.0) > 0
+            )
+            host_score = min(
+                1.0,
+                (0.72 if is_remote_or_explicit else 0.58)
+                + 0.04 * max(0, context.novel_host_access_count - 1),
+            )
+            host_conf = max(0.62, baseline_conf)
+            host_meta: Optional[dict[str, Any]] = None
+            if context.current_host_access_completeness != "complete":
+                host_conf = min(host_conf, 0.60)
+                host_meta = {
+                    "aggregation_completeness": {
+                        "prior_history_status": context.host_access_history_status,
+                        "current_window_status": context.current_host_access_completeness,
+                        "impacted_dimension": "unique_hosts",
+                    }
+                }
+            _add(
+                "new_host_access",
+                host_score,
+                f"User accessed {context.novel_host_access_count} previously unseen host(s) relative to {context.prior_host_access_count} historically accessed hosts.",
+                {
+                    "novel_hosts": {
+                        "observed": float(context.novel_host_access_count),
+                        "prior_distinct_hosts": float(context.prior_host_access_count),
+                        "prior_windows": float(context.prior_host_access_windows),
+                    }
+                },
+                conf=host_conf,
+                extra_baseline_meta=host_meta,
+            )
+
+        # 16. Newly discovered host endpoint (strictly causal org history + cold-start + completeness guard)
+        if (
+            entity_type == "host"
+            and context is not None
+            and context.org_host_history_complete
+            and context.is_newly_discovered_host
+            and context.org_prior_windows_before >= self.config.min_org_prior_windows_for_new_host
+            and context.org_prior_days_before >= self.config.min_org_prior_days_for_new_host
+            and context.org_prior_hosts_before >= self.config.min_org_prior_hosts_for_new_host
+        ):
+            _add(
+                "newly_discovered_host",
+                0.52,
+                f"Newly discovered host observed after {context.org_prior_hosts_before} prior hosts across {context.org_prior_days_before:.1f} days of history.",
+                {
+                    "newly_discovered_host": {
+                        "observed": 1.0,
+                        "org_prior_hosts": float(context.org_prior_hosts_before),
+                        "org_prior_windows": float(context.org_prior_windows_before),
+                    }
+                },
+                conf=0.65,
+            )
 
         return findings

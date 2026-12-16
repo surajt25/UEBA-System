@@ -1,4 +1,13 @@
-import type { AlertStatus, Severity } from "../types/ueba";
+import {
+  AlertTriangle,
+  HelpCircle,
+  History,
+  Info,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
+import type { AlertStatus, BehavioralActivityDataQuality, Severity } from "../types/ueba";
+import { resolveDataQualityPresentation } from "./behavioralActivityState";
 
 const SEVERITY_CLASSES: Record<Severity, string> = {
   critical: "bg-[#2A181B] text-[#E59898] border-[#613135]",
@@ -69,6 +78,40 @@ export function IpScopeBadge({ scope }: { scope: "internal" | "external" | "unkn
       className={`inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold rounded border uppercase tracking-wider leading-none ${cls}`}
     >
       {scope}
+    </span>
+  );
+}
+
+export function DataQualityBadge({
+  dataQuality,
+  compact = false,
+}: {
+  dataQuality?: BehavioralActivityDataQuality | null;
+  compact?: boolean;
+}) {
+  const pres = resolveDataQualityPresentation(dataQuality);
+  const Icon =
+    pres.tone === "verified"
+      ? ShieldCheck
+      : pres.tone === "origin"
+      ? Info
+      : pres.tone === "partial"
+      ? AlertTriangle
+      : pres.tone === "legacy"
+      ? History
+      : pres.tone === "invalid"
+      ? ShieldAlert
+      : HelpCircle;
+
+  return (
+    <span
+      role="status"
+      aria-label={pres.ariaLabel}
+      title={pres.description}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border tracking-tight leading-none ${pres.badgeClass}`}
+    >
+      <Icon className="w-3 h-3 shrink-0" aria-hidden="true" />
+      <span>{compact ? pres.label : pres.label}</span>
     </span>
   );
 }

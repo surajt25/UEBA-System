@@ -33,6 +33,8 @@ from features.file_access import FileFeatureExtractor
 from features.firewall import FirewallFeatureExtractor
 from features.network import NetworkFeatureExtractor
 from features.network_endpoint import NetworkEndpointFeatureExtractor
+from features.syslog import SyslogFeatureExtractor
+from features.web_error import WebErrorFeatureExtractor
 from normalization.ecs_mapper import NormalizedEvent
 from storage.feature_store import BehavioralBatchResult, FeatureStore
 from storage.schema import DEFAULT_WINDOW_CONFIGS_MINUTES
@@ -159,6 +161,8 @@ class FeatureAggregator:
                 DNSFeatureExtractor(),
                 FileFeatureExtractor(),
                 EndpointFeatureExtractor(),
+                WebErrorFeatureExtractor(),
+                SyslogFeatureExtractor(),
             ]
             if include_network_endpoint:
                 self.extractors.append(NetworkEndpointFeatureExtractor())
